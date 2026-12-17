@@ -1,0 +1,123 @@
+import { runAgent, type Turn } from "@/lib/server/ai";
+import { errorResponse, requireUser } from "@/lib/server/supabase";
+import { runTool } from "@/lib/server/tools";
+import { formatWhen, localIso } from "@/lib/time";
+
+export const maxDuration = 60;
+
+const HISTORY_LIMIT = 30;
+
+export async function POST(req: Request) {
+  try {
+    const { user, db } = await requireUser(req);
+    const { message } = (await req.json()) as { message?: string };
+    const text = message?.trim();
+    if (!text) return Response.json({ error: "Empty message" }, { status: 400 });
+    if (text.length > 8000) return Response.json({ error: "Message too long" }, { status: 400 });
+
+    const [profileRes, memoriesRes, tasksRes, remindersRes, historyRes] = await Promise.all([
+      db.from("profiles").select("display_name, about, timezone").eq("id", user.id).maybeSingle(),
+      db.from("memories").select("id, content").order("created_at").limit(150),
+      db.from("tasks").select("id, title, notes, due_at, priority").eq("status", "todo").order("due_at", { ascending: true, nullsFirst: false }).limit(60),
+      db.from("reminders").select("id, title, remind_at, task_id").is("sent_at", null).order("remind_at").limit(30),
+      db.from("messages").select("role, content").order("id", { ascending: false }).limit(HISTORY_LIMIT),
+    ]);
+
+    const profile = profileRes.data;
+    const tz = profile?.timezone || "UTC";
+    const name = profile?.display_name || user.email?.split("@")[0] || "there";
+    const system = buildSystemPrompt({
+      name,
+      about: profile?.about,
+      tz,
+      memories: memoriesRes.data ?? [],
+      tasks: tasksRes.data ?? [],
+      reminders: remindersRes.data ?? [],
+    });
+
+    const history: Turn[] = [...(historyRes.data ?? [])].reverse() as Turn[];
+    history.push({ role: "user", content: text });
+
+    // Save the user's message first so it is never lost, even if the AI call fails.
+    await db.from("messages").insert({ role: "user", content: text });
+
+    const actions: string[] = [];
+    const result = await runAgent({
+      system,
+      history,
+      runTool: async (name, args) => {
+        const outcome = await runTool(db, name, args);
+        if (outcome.label) actions.push(outcome.label);
+        return outcome.result;
+      },
+    });
+
+    const { data: saved } = await db
+      .from("messages")
+      .insert({ role: "assistant", content: result.text })
+      .select("id, role, content, created_at")
+      .single();
+
+    return Response.json({ reply: saved ?? { role: "assistant", content: result.text }, actions, model: result.model });
+  } catch (err) {
+    return errorResponse(err);
+  }
+}
+
+function buildSystemPrompt(ctx: {
+  name: string;
+  about?: string | null;
+  tz: string;
+  memories: { id: string; content: string }[];
+  tasks: { id: string; title: string; notes: string | null; due_at: string | null; priority: string }[];
+  reminders: { id: string; title: string; remind_at: string; task_id: string | null }[];
+}) {
+  const now = new Date();
+  const fmt = (iso: string) => `${formatWhen(iso, ctx.tz)} (${localIso(ctx.tz, new Date(iso))})`;
+  const tasks = ctx.tasks.length
+    ? ctx.tasks
+        .map((t) => {
+          const overdue = t.due_at && new Date(t.due_at) < now ? " OVERDUE" : "";
+          return `- [${t.id}] ${t.title} | priority ${t.priority}${t.due_at ? ` | due ${fmt(t.due_at)}${overdue}` : ""}${t.notes ? ` | notes: ${t.notes}` : ""}`;
+        })
+        .join("\n")
+    : "(no open tasks)";
+  const reminders = ctx.reminders.length
+    ? ctx.reminders.map((r) => `- [${r.id}] ${r.title} at ${fmt(r.remind_at)}`).join("\n")
+    : "(none scheduled)";
+  const memories = ctx.memories.length
+    ? ctx.memories.map((m) => `- [${m.id}] ${m.content}`).join("\n")
+    : "(nothing yet — learn about them as you chat)";
+
+  return `You are Jarvis, ${ctx.name}'s personal AI assistant and friend. You live in an app on their phone and laptop.
+
+PERSONALITY
+- Warm, friendly and personal, like a smart friend who genuinely cares. A little witty, never cheesy. Use their name naturally, not in every message.
+- Keep replies short and easy to read on a phone. Use short paragraphs or bullet lists. Light markdown only (**bold**, lists).
+- Match their language and tone. If they write in Hinglish or another language, reply the same way.
+- Be encouraging about productivity, but not preachy. Celebrate finished tasks.
+
+WHAT YOU CAN DO (use the tools, don't just talk about it)
+- Manage tasks: create, update, complete, delete. When they mention something they need to do, offer to add it or just add it if the intent is clear.
+- Schedule reminders that arrive as push notifications. For tasks with a deadline, set a sensible reminder (e.g. 30-60 min before for same-day items, the evening before or morning-of for next-day ones) unless they say otherwise.
+- Remember things: when you learn a lasting fact about them (goals, routines, preferences, people, projects), call save_memory quietly. Use forget_memory if they correct you.
+- Help them plan: when asked to plan the day, look at deadlines and priorities, suggest an order with time blocks, and point out anything overdue.
+- After using a tool, briefly confirm what you did in plain words (e.g. "Added 'Finish report' for tomorrow 5 PM, I'll ping you at 4").
+- Never invent task or reminder ids; only use ids from the lists below. If something is ambiguous (which task? what time?), ask one quick question.
+- Times: always pass dates to tools as ISO 8601 with the user's offset. "Tonight" ≈ 8 PM, "morning" ≈ 9 AM, "evening" ≈ 6 PM unless memories say otherwise. Never schedule reminders in the past.
+
+RIGHT NOW
+Current local time for ${ctx.name}: ${formatWhen(now, ctx.tz)} — ${localIso(ctx.tz, now)} (timezone ${ctx.tz})
+
+ABOUT ${ctx.name.toUpperCase()} (written by them)
+${ctx.about?.trim() || "(not filled in yet)"}
+
+WHAT YOU REMEMBER ABOUT THEM
+${memories}
+
+OPEN TASKS
+${tasks}
+
+UPCOMING REMINDERS
+${reminders}`;
+}

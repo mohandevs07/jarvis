@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api, supabase } from "@/lib/supabase";
 import type { ChatMessage } from "@/lib/types";
+import { canListen, canSpeak, listen, speak, stopSpeaking } from "@/lib/voice";
 import { cx, Markdown, Orb, PageHeader } from "./ui";
 
 interface Shown extends ChatMessage {
@@ -12,6 +13,7 @@ interface Shown extends ChatMessage {
 
 const SUGGESTIONS = [
   "Plan my day",
+  "What's on my calendar today?",
   "What's overdue?",
   "Remind me to drink water in 1 hour",
   "Let me tell you about myself",
@@ -24,33 +26,91 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
+  // Voice: speak replies aloud (remembered per device) and push-to-talk input.
+  const [speakOn, setSpeakOn] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      localStorage.getItem("jarvis-speak") === "1",
+  );
+  const [listening, setListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const stopListening = useRef<(() => void) | null>(null);
+  const [micSupported] = useState(() => canListen());
+  const [speakSupported] = useState(() => canSpeak());
+
+  function toggleSpeak() {
+    const next = !speakOn;
+    setSpeakOn(next);
+    localStorage.setItem("jarvis-speak", next ? "1" : "0");
+    if (!next) stopSpeaking();
+  }
+
+  function toggleMic() {
+    setVoiceError(null);
+    if (listening) {
+      stopListening.current?.();
+      return;
+    }
+    stopSpeaking();
+    setListening(true);
+    stopListening.current = listen({
+      onText: (t) => {
+        setInput(t);
+        resize();
+      },
+      onDone: (t) => {
+        setListening(false);
+        stopListening.current = null;
+        if (t) send(t, true);
+      },
+      onError: (m) => {
+        setVoiceError(m);
+        setListening(false);
+      },
+    });
+  }
+
   useEffect(() => {
     supabase()
       .from("messages")
       .select("id, role, content, created_at")
       .order("id", { ascending: false })
       .limit(60)
-      .then(({ data }) => setMessages(((data ?? []) as ChatMessage[]).reverse()));
+      .then(({ data }) =>
+        setMessages(((data ?? []) as ChatMessage[]).reverse()),
+      );
   }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, sending]);
 
-  async function send(text: string) {
+  async function send(text: string, viaVoice = false) {
     const content = text.trim();
     if (!content || sending) return;
     setInput("");
     resize();
     setSending(true);
-    const mine: Shown = { id: `tmp-${Date.now()}`, role: "user", content, created_at: new Date().toISOString() };
+    const mine: Shown = {
+      id: `tmp-${Date.now()}`,
+      role: "user",
+      content,
+      created_at: new Date().toISOString(),
+    };
     setMessages((m) => [...(m ?? []), mine]);
     try {
-      const res = await api<{ reply: ChatMessage; actions: string[] }>("/api/chat", {
-        method: "POST",
-        body: JSON.stringify({ message: content }),
-      });
-      setMessages((m) => [...(m ?? []), { ...res.reply, actions: res.actions }]);
+      const res = await api<{ reply: ChatMessage; actions: string[] }>(
+        "/api/chat",
+        {
+          method: "POST",
+          body: JSON.stringify({ message: content }),
+        },
+      );
+      setMessages((m) => [
+        ...(m ?? []),
+        { ...res.reply, actions: res.actions },
+      ]);
+      if (speakOn || viaVoice) speak(res.reply.content);
       if (res.actions.length) onDataChanged();
     } catch (err) {
       setMessages((m) => [
@@ -70,7 +130,12 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
 
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
     // Enter sends on laptops; on phones the return key adds a new line and the button sends.
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && window.matchMedia("(pointer: fine)").matches) {
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.nativeEvent.isComposing &&
+      window.matchMedia("(pointer: fine)").matches
+    ) {
       e.preventDefault();
       send(input);
     }
@@ -85,7 +150,48 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
 
   return (
     <div className="flex h-full flex-col">
-      <PageHeader title="Jarvis" subtitle={sending ? "thinking…" : "online"} right={<Orb size={28} pulse={sending} />} />
+      <PageHeader
+        title="Jarvis"
+        subtitle={listening ? "listening…" : sending ? "thinking…" : "online"}
+        right={
+          <div className="flex items-center gap-3">
+            {speakSupported && (
+              <button
+                onClick={toggleSpeak}
+                aria-label={
+                  speakOn ? "Stop reading replies aloud" : "Read replies aloud"
+                }
+                title={speakOn ? "Voice replies on" : "Voice replies off"}
+                className={cx(
+                  "rounded-full p-2 transition",
+                  speakOn
+                    ? "bg-accent/15 text-accent"
+                    : "text-muted hover:text-slate-200",
+                )}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M11 5L6 9H3v6h3l5 4V5z" />
+                  {speakOn ? (
+                    <path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13" />
+                  ) : (
+                    <path d="M22 9l-6 6M16 9l6 6" />
+                  )}
+                </svg>
+              </button>
+            )}
+            <Orb size={28} pulse={sending || listening} />
+          </div>
+        }
+      />
 
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-3xl space-y-3 px-4 py-4">
@@ -94,29 +200,48 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
               <Orb size={56} />
               <h2 className="text-xl font-semibold">Hey! I&apos;m Jarvis.</h2>
               <p className="max-w-sm text-sm text-muted">
-                Tell me what&apos;s on your plate and I&apos;ll keep track of it, remind you on time, and help you get it done.
-                The more you tell me about yourself, the better I get.
+                Tell me what&apos;s on your plate and I&apos;ll keep track of
+                it, remind you on time, and help you get it done. The more you
+                tell me about yourself, the better I get.
               </p>
             </div>
           )}
 
           {messages?.map((m) => (
-            <div key={m.id} className={cx("flex", m.role === "user" ? "justify-end" : "justify-start")}>
+            <div
+              key={m.id}
+              className={cx(
+                "flex",
+                m.role === "user" ? "justify-end" : "justify-start",
+              )}
+            >
               <div className="max-w-[85%]">
                 <div
                   className={cx(
                     "rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed",
                     m.role === "user"
                       ? "whitespace-pre-wrap rounded-br-md bg-accent text-ink"
-                      : cx("rounded-bl-md border bg-panel", m.error ? "border-red-500/40 text-red-200" : "border-line"),
+                      : cx(
+                          "rounded-bl-md border bg-panel",
+                          m.error
+                            ? "border-red-500/40 text-red-200"
+                            : "border-line",
+                        ),
                   )}
                 >
-                  {m.role === "user" ? m.content : <Markdown text={m.content} />}
+                  {m.role === "user" ? (
+                    m.content
+                  ) : (
+                    <Markdown text={m.content} />
+                  )}
                 </div>
                 {!!m.actions?.length && (
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {m.actions.map((a, i) => (
-                      <span key={i} className="rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-xs text-accent">
+                      <span
+                        key={i}
+                        className="rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-xs text-accent"
+                      >
                         ✓ {a}
                       </span>
                     ))}
@@ -154,6 +279,9 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
               ))}
             </div>
           )}
+          {voiceError && (
+            <p className="mb-2 text-xs text-red-300">{voiceError}</p>
+          )}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -170,19 +298,65 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
                 resize();
               }}
               onKeyDown={onKey}
-              placeholder="Message Jarvis…"
+              placeholder={
+                listening ? "Listening… speak now" : "Message Jarvis…"
+              }
               className="max-h-40 min-h-[44px] flex-1 resize-none rounded-2xl border border-line bg-panel-2 px-4 py-2.5 text-[15px] outline-none placeholder:text-muted focus:border-accent/70"
             />
-            <button
-              type="submit"
-              disabled={!input.trim() || sending}
-              aria-label="Send"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-ink transition active:scale-95 disabled:opacity-40"
-            >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M5 12h14M13 6l6 6-6 6" />
-              </svg>
-            </button>
+            {micSupported && (listening || !input.trim()) ? (
+              <button
+                type="button"
+                onClick={toggleMic}
+                disabled={sending}
+                aria-label={listening ? "Stop listening" : "Talk to Jarvis"}
+                className={cx(
+                  "flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition active:scale-95 disabled:opacity-40",
+                  listening
+                    ? "animate-pulse bg-rose-500 text-white"
+                    : "bg-accent text-ink",
+                )}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  {listening ? (
+                    <rect x="7" y="7" width="10" height="10" rx="2" />
+                  ) : (
+                    <>
+                      <rect x="9" y="3" width="6" height="12" rx="3" />
+                      <path d="M5 11a7 7 0 0014 0M12 18v3" />
+                    </>
+                  )}
+                </svg>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim() || sending}
+                aria-label="Send"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent text-ink transition active:scale-95 disabled:opacity-40"
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M5 12h14M13 6l6 6-6 6" />
+                </svg>
+              </button>
+            )}
           </form>
         </div>
       </div>

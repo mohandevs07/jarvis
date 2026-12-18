@@ -12,6 +12,12 @@ Your own personal AI assistant: friendly chat that remembers you, tasks with dea
 - **Reminders**: push notifications to every device you enable, even when the app is closed.
 - **Installable PWA**: one codebase for phone and laptop.
 
+## New in v2
+
+- **Morning briefing**: a daily push at your chosen time with today's events, overdue items, top tasks, and important unread email. It also lands in Chat so you can reply to it.
+- **Voice**: tap the mic to talk, and turn on spoken replies. Uses the browser's free built-in speech engine.
+- **Google Calendar + Gmail**: Jarvis sees your schedule, adds and removes events, and searches and reads your email (read-only). Setup: [docs/V2-SETUP.md](docs/V2-SETUP.md).
+
 ## Free stack
 
 | Part | Service |
@@ -60,4 +66,4 @@ Adding another OpenAI-compatible provider is a small change in `src/lib/server/a
 
 ## Coming next
 
-Google Calendar and Gmail, a morning briefing notification, and voice chat.
+Ideas: weekly review, habit tracking, smarter nudges for overdue tasks.

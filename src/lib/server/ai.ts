@@ -12,6 +12,13 @@ const DEFAULT_MODELS =
   "gemini:gemini-3.8-flash,gemini:gemini-3.5-flash-lite,groq:openai/gpt-oss-120b,groq:llama-3.3-70b-versatile";
 
 const MAX_TOOL_ROUNDS = 6;
+/** Longest we wait for one model call before moving to the next model. */
+const CALL_TIMEOUT_MS = 20_000;
+/** Total time budget, kept under the route's maxDuration so the user never sees a 504. */
+const TOTAL_BUDGET_MS = 50_000;
+/** After a model says it's busy or out of quota, skip it for this long (per warm server instance). */
+const COOLDOWN_MS = 2 * 60_000;
+const cooldownUntil = new Map<string, number>();
 
 export interface Turn {
   role: "user" | "assistant";
@@ -46,16 +53,26 @@ export async function runAgent(opts: {
   let toolsRan = false;
   const tracked = { ...opts, runTool: (n: string, a: Record<string, unknown>) => ((toolsRan = true), opts.runTool(n, a)) };
 
+  const started = Date.now();
+  // Models that recently failed go last instead of first.
+  const ordered = [
+    ...models.filter((m) => (cooldownUntil.get(m) ?? 0) <= started),
+    ...models.filter((m) => (cooldownUntil.get(m) ?? 0) > started),
+  ];
+
   let lastError: unknown;
-  for (const entry of models) {
+  for (const entry of ordered) {
+    if (Date.now() - started > TOTAL_BUDGET_MS - 5_000) break;
     const [provider, ...rest] = entry.split(":");
     const model = rest.join(":");
     try {
       const text =
         provider === "gemini" ? await runGemini(model, tracked) : await runGroq(model, tracked);
+      cooldownUntil.delete(entry);
       return { text: text.trim() || "Done.", model: entry };
     } catch (err) {
       lastError = err;
+      cooldownUntil.set(entry, Date.now() + COOLDOWN_MS);
       if (toolsRan) {
         console.error(`[jarvis] ${entry} failed after running tools:`, err);
         return { text: "Done. (I hit a hiccup while writing my reply, but the changes listed above went through.)", model: entry };
@@ -63,9 +80,8 @@ export async function runAgent(opts: {
       console.warn(`[jarvis] ${entry} failed, trying next model:`, err instanceof Error ? err.message : err);
     }
   }
-  throw new Error(
-    `All AI models failed. Last error: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-  );
+  console.error("[jarvis] all models failed", lastError);
+  throw new Error("All my AI models are busy right now. Please try again in a minute.");
 }
 
 // ---------------- Google Gemini ----------------
@@ -73,7 +89,11 @@ export async function runAgent(opts: {
 let gemini: GoogleGenAI | null = null;
 
 async function runGemini(model: string, { system, history, runTool }: Parameters<typeof runAgent>[0]) {
-  gemini ??= new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+  // No SDK retries: a busy model should fail fast so we can move to the next one.
+  gemini ??= new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY!,
+    httpOptions: { timeout: CALL_TIMEOUT_MS, retryOptions: { attempts: 1 } },
+  });
   const contents: Content[] = history.map((t) => ({
     role: t.role === "assistant" ? "model" : "user",
     parts: [{ text: t.content }],
@@ -137,6 +157,7 @@ async function runGroq(model: string, { system, history, runTool }: Parameters<t
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ model, messages, tools, tool_choice: "auto", temperature: 0.7 }),
+      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Groq ${res.status}: ${(await res.text()).slice(0, 300)}`);
     const json = await res.json();

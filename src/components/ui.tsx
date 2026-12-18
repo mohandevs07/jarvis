@@ -82,6 +82,7 @@ export function Orb({ size = 28, pulse }: { size?: number; pulse?: boolean }) {
 export function Markdown({ text }: { text: string }) {
   const lines = text.split("\n");
   const blocks: ReactNode[] = [];
+  let code: string[] | null = null;
   let list: { ordered: boolean; items: string[] } | null = null;
   const flush = () => {
     if (!list) return;
@@ -96,6 +97,25 @@ export function Markdown({ text }: { text: string }) {
     list = null;
   };
   for (const line of lines) {
+    // ``` fenced code blocks
+    if (/^\s*```/.test(line)) {
+      if (code) {
+        blocks.push(
+          <pre key={blocks.length} className="my-2 overflow-x-auto rounded-lg bg-black/40 p-3 text-[13px] leading-snug">
+            <code>{code.join("\n")}</code>
+          </pre>,
+        );
+        code = null;
+      } else {
+        flush();
+        code = [];
+      }
+      continue;
+    }
+    if (code) {
+      code.push(line);
+      continue;
+    }
     const bullet = line.match(/^\s*[-*•]\s+(.*)/);
     const num = line.match(/^\s*\d+[.)]\s+(.*)/);
     if (bullet || num) {
@@ -117,10 +137,32 @@ export function Markdown({ text }: { text: string }) {
     );
   }
   flush();
+  if (code) blocks.push(<pre key={blocks.length} className="my-2 overflow-x-auto rounded-lg bg-black/40 p-3 text-[13px]"><code>{code.join("\n")}</code></pre>);
   return <>{blocks}</>;
 }
 
-function inline(s: string): ReactNode[] {
+/** Turns simple LaTeX like $r_1 \\times c_1$ into readable text. */
+function plainMath(s: string): string {
+  return s.replace(/\$([^$\n]+)\$/g, (whole, m: string) =>
+    // Only touch things that look like LaTeX, so "$5 and $10" stays as-is.
+    !/[\\_^]/.test(m)
+      ? whole
+      : m
+      .replace(/\\times/g, "×")
+      .replace(/\\cdot/g, "·")
+      .replace(/\\le(q)?/g, "≤")
+      .replace(/\\ge(q)?/g, "≥")
+      .replace(/\\neq/g, "≠")
+      .replace(/\\(text|mathrm)\{([^}]*)\}/g, "$2")
+      .replace(/_\{?([A-Za-z0-9]+)\}?/g, "$1")
+      .replace(/\^\{?2\}?/g, "²")
+      .replace(/\^\{?3\}?/g, "³")
+      .replace(/\\/g, ""),
+  );
+}
+
+function inline(raw: string): ReactNode[] {
+  const s = plainMath(raw);
   return s.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) => {
     if (part.startsWith("**") && part.endsWith("**")) return <strong key={i}>{part.slice(2, -2)}</strong>;
     if (part.startsWith("`") && part.endsWith("`"))

@@ -44,7 +44,11 @@ export async function requireUser(req: Request): Promise<{ user: User; db: Supab
 
 export function errorResponse(err: unknown): Response {
   const status = err instanceof HttpError ? err.status : 500;
-  const message = err instanceof Error ? err.message : "Something went wrong";
+  // Supabase errors are plain objects with a message, not Error instances.
+  const message =
+    err && typeof err === "object" && "message" in err && typeof err.message === "string"
+      ? err.message
+      : "Something went wrong";
   if (status === 500) console.error(err);
   return Response.json({ error: message }, { status });
 }

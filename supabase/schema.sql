@@ -86,6 +86,13 @@ create table if not exists public.push_subscriptions (
   created_at timestamptz not null default now()
 );
 
+-- ---------- API access ----------
+-- Newer Supabase projects don't expose new tables to the API automatically.
+-- Grant access explicitly; Row Level Security below still limits each user to their own rows.
+grant usage on schema public to anon, authenticated, service_role;
+grant select, insert, update, delete on all tables in schema public to authenticated, service_role;
+grant usage, select on all sequences in schema public to authenticated, service_role;
+
 -- ---------- Row Level Security: each user only sees their own rows ----------
 alter table public.profiles enable row level security;
 alter table public.memories enable row level security;

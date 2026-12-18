@@ -11,14 +11,25 @@ create extension if not exists pg_cron;
 create extension if not exists pg_net;
 
 -- Store the URL and secret in Supabase Vault (encrypted), not in the job text.
--- If you need to change them later, see the "update" lines at the bottom.
-select vault.create_secret('https://YOUR-APP.vercel.app', 'jarvis_app_url');
-select vault.create_secret('PASTE-YOUR-CRON-SECRET-HERE', 'jarvis_cron_secret');
+-- Safe to re-run: existing values are updated instead of duplicated.
+do $$
+declare
+  app_url text := 'https://YOUR-APP.vercel.app';
+  cron_secret text := 'PASTE-YOUR-CRON-SECRET-HERE';
+begin
+  if exists (select 1 from vault.secrets where name = 'jarvis_app_url') then
+    perform vault.update_secret((select id from vault.secrets where name = 'jarvis_app_url'), app_url);
+  else
+    perform vault.create_secret(app_url, 'jarvis_app_url');
+  end if;
+  if exists (select 1 from vault.secrets where name = 'jarvis_cron_secret') then
+    perform vault.update_secret((select id from vault.secrets where name = 'jarvis_cron_secret'), cron_secret);
+  else
+    perform vault.create_secret(cron_secret, 'jarvis_cron_secret');
+  end if;
+end $$;
 
--- Remove an older copy of the job if you are re-running this file
-select cron.unschedule('jarvis-reminders')
-where exists (select 1 from cron.job where jobname = 'jarvis-reminders');
-
+-- Scheduling a job with an existing name replaces it, so re-running is fine.
 select cron.schedule(
   'jarvis-reminders',
   '* * * * *',  -- every minute
@@ -35,8 +46,6 @@ select cron.schedule(
   $$
 );
 
--- To change the URL or secret later, run:
---   select vault.update_secret((select id from vault.secrets where name = 'jarvis_app_url'), 'https://NEW-URL.vercel.app');
---   select vault.update_secret((select id from vault.secrets where name = 'jarvis_cron_secret'), 'NEW-SECRET');
+-- To change the URL or secret later, edit the values at the top and run this file again.
 -- To see recent runs:
 --   select * from cron.job_run_details order by start_time desc limit 10;

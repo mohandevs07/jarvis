@@ -144,6 +144,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
       return;
     }
     let reply: ChatMessage | null = null;
+    let laptopAction = false;
     setSending(true);
     const mine: Shown = {
       id: `tmp-${Date.now()}`,
@@ -165,6 +166,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         { ...res.reply, actions: res.actions },
       ]);
       reply = res.reply;
+      laptopAction = res.actions.some((a) => a.startsWith("Laptop:"));
       if (res.actions.length) onDataChanged();
     } catch (err) {
       setMessages((m) => [
@@ -180,7 +182,8 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     } finally {
       setSending(false);
     }
-    if (reply && (speakOn || viaVoice)) await play(reply.id, reply.content);
+    // Laptop commands always get a spoken "Right away, sir." so you know it heard you.
+    if (reply && (speakOn || viaVoice || laptopAction)) await play(reply.id, reply.content);
   }
   const sendRef = useRef(send);
   useEffect(() => {

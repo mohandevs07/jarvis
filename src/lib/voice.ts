@@ -85,7 +85,7 @@ export function toSpeech(text: string) {
 }
 
 let voicesReady: Promise<SpeechSynthesisVoice[]> | null = null;
-function voices() {
+export function voices() {
   voicesReady ??= new Promise((resolve) => {
     const list = speechSynthesis.getVoices();
     if (list.length) return resolve(list);
@@ -95,22 +95,48 @@ function voices() {
   return voicesReady;
 }
 
-export async function speak(text: string) {
+export interface VoicePref {
+  voice: string; // voiceURI, "" = automatic
+  rate: number;
+  pitch: number;
+}
+const PREF_KEY = "jarvis-voice";
+export function getVoicePref(): VoicePref {
+  const d = { voice: "", rate: 1.03, pitch: 1 };
+  if (typeof window === "undefined") return d;
+  try {
+    return { ...d, ...JSON.parse(localStorage.getItem(PREF_KEY) || "{}") };
+  } catch {
+    return d;
+  }
+}
+export function setVoicePref(p: VoicePref) {
+  localStorage.setItem(PREF_KEY, JSON.stringify(p));
+}
+
+/** Speaks text; resolves when it finishes or is stopped. */
+export async function speak(text: string, pref: VoicePref = getVoicePref()): Promise<void> {
   if (!canSpeak()) return;
   stopSpeaking();
   const utter = new SpeechSynthesisUtterance(toSpeech(text));
   const lang = navigator.language || "en-IN";
   const list = await voices();
-  // Prefer a natural-sounding voice in the user's language, then any English one.
+  // The chosen voice, else a natural-sounding voice in the user's language, then any English one.
   const pick =
+    (pref.voice ? list.find((v) => v.voiceURI === pref.voice) : undefined) ??
     list.find((v) => v.lang === lang && /natural|neural|google/i.test(v.name)) ??
     list.find((v) => v.lang === lang) ??
     list.find((v) => v.lang.startsWith("en") && /natural|neural|google/i.test(v.name)) ??
     list.find((v) => v.lang.startsWith("en"));
   if (pick) utter.voice = pick;
   utter.lang = pick?.lang ?? lang;
-  utter.rate = 1.03;
-  speechSynthesis.speak(utter);
+  utter.rate = pref.rate;
+  utter.pitch = pref.pitch;
+  return new Promise((resolve) => {
+    utter.onend = () => resolve();
+    utter.onerror = () => resolve();
+    speechSynthesis.speak(utter);
+  });
 }
 
 export function stopSpeaking() {

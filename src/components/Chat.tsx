@@ -11,6 +11,10 @@ interface Shown extends ChatMessage {
   error?: boolean;
 }
 
+// "read that out loud", "can u read the above message", "say it again" …
+const READ_ALOUD =
+  /^(?:(?:can|could|will|would)\s+(?:you|u)\s+|pl(?:ea)?se?\s+|pls\s+)?(?:read|say|speak|repeat)\b(?:.*\b(?:aloud|out\s*loud|above|again|(?:that|this|the|your|last)\s+(?:message|reply|answer|one))\b.*|\s+(?:that|it|this)(?:\s+(?:for\s+)?(?:me|mr))?\s*[.!?]*)$/i;
+
 const SUGGESTIONS = [
   "Plan my day",
   "What's on my calendar today?",
@@ -37,6 +41,19 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
   const stopListening = useRef<(() => void) | null>(null);
   const [micSupported] = useState(() => canListen());
   const [speakSupported] = useState(() => canSpeak());
+
+  // Which message is being read aloud right now (🔊 button under each reply).
+  const [playing, setPlaying] = useState<string | number | null>(null);
+  async function play(id: string | number, text: string) {
+    if (playing === id) {
+      stopSpeaking();
+      setPlaying(null);
+      return;
+    }
+    setPlaying(id);
+    await speak(text);
+    setPlaying((cur) => (cur === id ? null : cur));
+  }
 
   function toggleSpeak() {
     const next = !speakOn;
@@ -90,6 +107,12 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     if (!content || sending) return;
     setInput("");
     resize();
+    // "Read that message for me" → read the last reply aloud instead of asking the AI.
+    const last = [...(messages ?? [])].reverse().find((m) => m.role === "assistant" && !m.error);
+    if (last && content.length < 80 && READ_ALOUD.test(content)) {
+      play(last.id, last.content);
+      return;
+    }
     setSending(true);
     const mine: Shown = {
       id: `tmp-${Date.now()}`,
@@ -110,7 +133,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         ...(m ?? []),
         { ...res.reply, actions: res.actions },
       ]);
-      if (speakOn || viaVoice) speak(res.reply.content);
+      if (speakOn || viaVoice) play(res.reply.id, res.reply.content);
       if (res.actions.length) onDataChanged();
     } catch (err) {
       setMessages((m) => [
@@ -235,6 +258,31 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
                     <Markdown text={m.content} />
                   )}
                 </div>
+                {m.role === "assistant" && !m.error && speakSupported && (
+                  <button
+                    onClick={() => play(m.id, m.content)}
+                    aria-label={playing === m.id ? "Stop reading" : "Read aloud"}
+                    title={playing === m.id ? "Stop" : "Read aloud"}
+                    className={cx(
+                      "mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs transition",
+                      playing === m.id
+                        ? "bg-accent/15 text-accent"
+                        : "text-muted hover:bg-panel hover:text-slate-200",
+                    )}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                      {playing === m.id ? (
+                        <rect x="6" y="6" width="12" height="12" rx="2" />
+                      ) : (
+                        <>
+                          <path d="M11 5 6 9H2v6h4l5 4V5z" />
+                          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+                        </>
+                      )}
+                    </svg>
+                    {playing === m.id ? "Stop" : "Listen"}
+                  </button>
+                )}
                 {!!m.actions?.length && (
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {m.actions.map((a, i) => (

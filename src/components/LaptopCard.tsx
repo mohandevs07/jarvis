@@ -9,12 +9,13 @@ interface Device {
   name: string;
   last_seen: string | null;
   info: { os?: string } | null;
+  announce?: boolean; // arrives with v4.sql
 }
 
 const online = (d: Device, now: number) => !!d.last_seen && now - new Date(d.last_seen).getTime() < 20_000;
 
 async function loadDevices(): Promise<Device[] | "missing"> {
-  const { data, error } = await supabase().from("devices").select("id, name, last_seen, info").order("created_at");
+  const { data, error } = await supabase().from("devices").select("*").order("created_at");
   if (error) return "missing";
   return (data ?? []) as Device[];
 }
@@ -56,6 +57,13 @@ export default function LaptopCard() {
     }
   }
 
+  async function toggleAnnounce(d: Device) {
+    const announce = !d.announce;
+    setDevices((cur) => (Array.isArray(cur) ? cur.map((x) => (x.id === d.id ? { ...x, announce } : x)) : cur));
+    const { error } = await supabase().from("devices").update({ announce }).eq("id", d.id);
+    if (error) setMsg(error.message);
+  }
+
   async function remove(d: Device) {
     if (!confirm(`Remove ${d.name}? Jarvis won't be able to control it until you pair it again.`)) return;
     await supabase().from("devices").delete().eq("id", d.id);
@@ -95,9 +103,25 @@ export default function LaptopCard() {
                 </div>
                 <div className="text-xs text-muted">{on ? "Online, ready for commands" : d.last_seen ? "Offline: start Jarvis Helper" : "Waiting for the helper to connect…"}</div>
               </div>
-              <Button variant="ghost" onClick={() => remove(d)}>
-                Remove
-              </Button>
+              <div className="flex shrink-0 items-center gap-2">
+                {d.announce !== undefined && (
+                  <button
+                    role="switch"
+                    aria-checked={d.announce}
+                    onClick={() => toggleAnnounce(d)}
+                    title="Speak briefings and nudges out loud on this laptop, even when Jarvis is closed"
+                    className={cx(
+                      "rounded-full px-2.5 py-1 text-xs transition",
+                      d.announce ? "bg-accent/15 text-accent" : "border border-line text-muted",
+                    )}
+                  >
+                    {d.announce ? "🔊 Speaks aloud" : "🔇 Silent"}
+                  </button>
+                )}
+                <Button variant="ghost" onClick={() => remove(d)}>
+                  Remove
+                </Button>
+              </div>
             </div>
           );
         })}

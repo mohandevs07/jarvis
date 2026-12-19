@@ -6,6 +6,11 @@ Run it:   python jarvis-helper.py
 First run asks for the pairing code from Jarvis (Me -> Laptop -> Pair this laptop).
 Start automatically with Windows:   python jarvis-helper.py --startup
 Forget the pairing:                 python jarvis-helper.py --reset
+Hear the voices you can pick:       python jarvis-helper.py --voices
+Test the voice:                     python jarvis-helper.py --say "Good morning, sir"
+
+It also reads your morning briefing and heads-up nudges out loud, even when the
+Jarvis app is closed (turn this off per laptop in Me -> Laptop).
 
 Safety: it only does a fixed list of things (open apps and links, YouTube, volume,
 media keys, status, lock). It never runs commands sent from the internet.
@@ -28,7 +33,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "1.1"
+ANNOUNCE_EVERY = 10
 CONFIG = Path.home() / ".jarvis-helper.json"
 POLL_SECONDS = 2
 INFO_EVERY = 30
@@ -110,6 +116,84 @@ def rpc(cfg, fn, body):
     with urllib.request.urlopen(req, timeout=15) as r:
         raw = r.read()
         return json.loads(raw) if raw else None
+
+
+# ---------------------------------------------------------------- speaking
+
+_speaker = None  # the running speech process, so two messages never talk over each other
+
+
+def clean_for_speech(text):
+    text = re.sub(r"```.*?```", " (I've put the details on screen.) ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"[*_#>]", "", text)
+    text = re.sub(r"^\s*[-•]\s+", "", text, flags=re.M)
+    text = re.sub(r"https?://\S+", "", text)
+    # Emoji and other symbols don't read well.
+    text = "".join(
+        ch for ch in text if (ord(ch) < 0x2190 or 0x3000 <= ord(ch) < 0x1F000) and not 0xFE00 <= ord(ch) <= 0xFE0F and ch != "\u200d"
+    )
+    text = re.sub(r"\s*\n\s*", "\n", text.strip())
+    text = re.sub(r"(?<![.!?:,])\n", ". ", text).replace("\n", " ")
+    text = re.sub(r"\.\s*\.", ".", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def say(text, cfg=None, wait=False):
+    """Speaks text with the computer's own voice (Windows SAPI, macOS say, Linux spd-say/espeak)."""
+    global _speaker
+    text = clean_for_speech(text)
+    if not text:
+        return
+    if _speaker and _speaker.poll() is None:
+        _speaker.wait()  # finish the previous message first
+    voice = (cfg or {}).get("voice", "")
+    rate = int((cfg or {}).get("rate", 0))
+    env = dict(os.environ, JARVIS_SAY=text, JARVIS_VOICE=voice)
+    if IS_WIN:
+        # Text goes through an environment variable, never into the command itself.
+        script = (
+            "Add-Type -AssemblyName System.Speech;"
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "if($env:JARVIS_VOICE){try{$s.SelectVoice($env:JARVIS_VOICE)}catch{}}"
+            "else{$m=$s.GetInstalledVoices()|%{$_.VoiceInfo}|?{$_.Gender -eq 'Male' -and $_.Culture.Name -like 'en*'}|Select -First 1;if($m){$s.SelectVoice($m.Name)}}"
+            f"$s.Rate={rate};$s.Speak($env:JARVIS_SAY)"
+        )
+        flags = 0x08000000  # CREATE_NO_WINDOW
+        _speaker = subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script], env=env, creationflags=flags
+        )
+    elif IS_MAC:
+        _speaker = subprocess.Popen(["say"] + (["-v", voice] if voice else []) + [text])
+    else:
+        tool = shutil.which("spd-say") or shutil.which("espeak")
+        if not tool:
+            return
+        _speaker = subprocess.Popen([tool, text])
+    if wait:
+        _speaker.wait()
+
+
+def list_voices():
+    if IS_WIN:
+        subprocess.run([
+            "powershell", "-NoProfile", "-Command",
+            "Add-Type -AssemblyName System.Speech;(New-Object System.Speech.Synthesis.SpeechSynthesizer)"
+            ".GetInstalledVoices()|%{$_.VoiceInfo.Name + '  (' + $_.VoiceInfo.Gender + ', ' + $_.VoiceInfo.Culture + ')'}",
+        ])
+        print('\nPick one:  python jarvis-helper.py --voice "Microsoft David Desktop"')
+    elif IS_MAC:
+        subprocess.run(["say", "-v", "?"])
+    else:
+        print("Uses spd-say or espeak's default voice.")
+
+
+def announce(cfg):
+    items = rpc(cfg, "device_announcements", {"p_token": cfg["token"]}) or []
+    for m in items:
+        print(f"[jarvis] speaking {m.get('kind')}")
+        say(m.get("content", ""), cfg)
 
 
 # ---------------------------------------------------------------- actions
@@ -307,9 +391,26 @@ def main():
     if "--startup" in sys.argv:
         install_startup()
         return
+    if "--voices" in sys.argv:
+        list_voices()
+        return
+    if "--say" in sys.argv:
+        i = sys.argv.index("--say")
+        say(" ".join(sys.argv[i + 1:]) or "Good morning, sir. All systems are online.", load_config(), wait=True)
+        return
+    if "--voice" in sys.argv or "--rate" in sys.argv:
+        cfg = load_config() or pair()
+        if "--voice" in sys.argv:
+            cfg["voice"] = sys.argv[sys.argv.index("--voice") + 1]
+        if "--rate" in sys.argv:
+            cfg["rate"] = max(-10, min(10, int(sys.argv[sys.argv.index("--rate") + 1])))
+        CONFIG.write_text(json.dumps(cfg))
+        say("Voice updated. How do I sound, sir?", cfg, wait=True)
+        return
     cfg = load_config() or pair()
     print("Jarvis Helper is running. Keep this window open (or use --startup). Ctrl+C to stop.")
     last_info = 0.0
+    last_announce = 0.0
     backoff = POLL_SECONDS
     while True:
         try:
@@ -318,6 +419,13 @@ def main():
                 info, last_info = system_info(), time.time()
             commands = rpc(cfg, "device_poll", {"p_token": cfg["token"], "p_info": info}) or []
             backoff = POLL_SECONDS
+            if time.time() - last_announce > ANNOUNCE_EVERY:
+                last_announce = time.time()
+                try:
+                    announce(cfg)
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:  # 404 = v4.sql not run yet; speaking stays off until then
+                        raise
             for c in commands:
                 fn = ACTIONS.get(c.get("action"))
                 try:

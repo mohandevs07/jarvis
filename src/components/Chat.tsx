@@ -122,7 +122,13 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         const have = new Set((cur ?? []).map((m) => m.id));
         return [...(cur ?? []), ...fresh.filter((m) => !have.has(m.id))];
       });
-      if (speakRef.current) for (const m of fresh) await play(m.id, m.content);
+      // A laptop helper that speaks aloud already announces these; don't talk over it.
+      const { data: devices } = await supabase().from("devices").select("*");
+      const helperSpeaks = (devices ?? []).some(
+        (d: { announce?: boolean; last_seen?: string | null }) =>
+          d.announce && d.last_seen && Date.now() - new Date(d.last_seen).getTime() < 20_000,
+      );
+      if (speakRef.current && !helperSpeaks) for (const m of fresh) await play(m.id, m.content);
     }, 20_000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps

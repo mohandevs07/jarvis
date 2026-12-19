@@ -6,6 +6,7 @@ import { supabase } from "@/lib/supabase";
 import type { Memory, Profile } from "@/lib/types";
 import BriefingCard from "./BriefingCard";
 import GoogleCard from "./GoogleCard";
+import VoiceCard from "./VoiceCard";
 import NotificationToggle from "./NotificationToggle";
 import { Button, Card, Input, PageHeader, SectionTitle, Select, Textarea } from "./ui";
 
@@ -129,6 +130,9 @@ export default function Settings({ session }: { session: Session }) {
 
         <SectionTitle>Daily briefing</SectionTitle>
         {profile && <BriefingCard profile={profile} onChange={setProfile} />}
+
+        <SectionTitle>Voice</SectionTitle>
+        <VoiceCard />
 
         <SectionTitle>Google</SectionTitle>
         <GoogleCard />

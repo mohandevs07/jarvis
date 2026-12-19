@@ -12,6 +12,14 @@ Your own personal AI assistant: friendly chat that remembers you, tasks with dea
 - **Reminders**: push notifications to every device you enable, even when the app is closed.
 - **Installable PWA**: one codebase for phone and laptop.
 
+## New in v3
+- **Heads-up nudges** before deadlines and calendar events, spoken aloud when voice is on.
+- **Hands-free mode:** say "Jarvis, …" and keep talking.
+- **Live info:** web search (Groq Compound, free) and weather (Open-Meteo, free).
+- **Laptop control** through a small, safe helper app (`public/jarvis-helper.py`).
+
+Setup: see [docs/V3-SETUP.md](docs/V3-SETUP.md).
+
 ## New in v2
 
 - **Morning briefing**: a daily push at your chosen time with today's events, overdue items, top tasks, and important unread email. It also lands in Chat so you can reply to it.

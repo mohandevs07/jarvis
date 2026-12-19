@@ -72,6 +72,25 @@ export default function BriefingCard({ profile, onChange }: { profile: Profile; 
           />
         </label>
       )}
+      {profile.nudges_enabled !== undefined && (
+        <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
+          <div>
+            <div className="text-sm font-medium">Heads-up nudges</div>
+            <div className="text-xs text-muted">Jarvis pings you before deadlines and 15 min before calendar events.</div>
+          </div>
+          <button
+            role="switch"
+            aria-checked={profile.nudges_enabled}
+            aria-label="Heads-up nudges"
+            onClick={() => save({ nudges_enabled: !profile.nudges_enabled })}
+            className={cx("relative h-7 w-12 shrink-0 rounded-full transition", profile.nudges_enabled ? "bg-accent" : "bg-line")}
+          >
+            <span
+              className={cx("absolute top-1 h-5 w-5 rounded-full bg-white transition-all", profile.nudges_enabled ? "left-6" : "left-1")}
+            />
+          </button>
+        </div>
+      )}
       <Button variant="ghost" className="w-full" disabled={busy} onClick={sendNow}>
         {busy ? "Writing your briefing…" : "Send me a briefing now"}
       </Button>

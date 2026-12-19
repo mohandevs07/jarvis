@@ -32,6 +32,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   created_at: string;
+  kind?: string | null; // "briefing" | "nudge" when Jarvis spoke up on its own
 }
 
 export interface Profile {
@@ -41,4 +42,5 @@ export interface Profile {
   timezone: string;
   briefing_enabled?: boolean;
   briefing_time?: string; // "08:00:00"
+  nudges_enabled?: boolean;
 }

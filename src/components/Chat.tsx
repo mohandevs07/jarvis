@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { api, supabase } from "@/lib/supabase";
 import type { ChatMessage } from "@/lib/types";
-import { canListen, canSpeak, listen, speak, stopSpeaking } from "@/lib/voice";
+import { canListen, canSpeak, listen, speak, startHandsFree, stopSpeaking, type HandsFreeState } from "@/lib/voice";
 import { cx, Markdown, Orb, PageHeader } from "./ui";
 
 interface Shown extends ChatMessage {
@@ -90,13 +90,43 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
   useEffect(() => {
     supabase()
       .from("messages")
-      .select("id, role, content, created_at")
+      .select("*")
       .order("id", { ascending: false })
       .limit(60)
       .then(({ data }) =>
         setMessages(((data ?? []) as ChatMessage[]).reverse()),
       );
   }, []);
+
+  // Jarvis speaking up on its own: pick up briefings and nudges that arrive while the app is open.
+  const lastId = useRef(0);
+  useEffect(() => {
+    const ids = (messages ?? []).map((m) => m.id).filter((id): id is number => typeof id === "number");
+    if (ids.length) lastId.current = Math.max(lastId.current, ...ids);
+  }, [messages]);
+  const speakRef = useRef(false);
+  useEffect(() => {
+    if (messages === null) return;
+    const timer = setInterval(async () => {
+      if (document.hidden || !lastId.current) return;
+      const { data } = await supabase()
+        .from("messages")
+        .select("*")
+        .gt("id", lastId.current)
+        .order("id")
+        .limit(20);
+      const fresh = ((data ?? []) as ChatMessage[]).filter((m) => m.kind);
+      if (!fresh.length) return;
+      lastId.current = Math.max(lastId.current, ...fresh.map((m) => Number(m.id)));
+      setMessages((cur) => {
+        const have = new Set((cur ?? []).map((m) => m.id));
+        return [...(cur ?? []), ...fresh.filter((m) => !have.has(m.id))];
+      });
+      if (speakRef.current) for (const m of fresh) await play(m.id, m.content);
+    }, 20_000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages === null]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -110,9 +140,10 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     // "Read that message for me" → read the last reply aloud instead of asking the AI.
     const last = [...(messages ?? [])].reverse().find((m) => m.role === "assistant" && !m.error);
     if (last && content.length < 80 && READ_ALOUD.test(content)) {
-      play(last.id, last.content);
+      await play(last.id, last.content);
       return;
     }
+    let reply: ChatMessage | null = null;
     setSending(true);
     const mine: Shown = {
       id: `tmp-${Date.now()}`,
@@ -133,7 +164,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         ...(m ?? []),
         { ...res.reply, actions: res.actions },
       ]);
-      if (speakOn || viaVoice) play(res.reply.id, res.reply.content);
+      reply = res.reply;
       if (res.actions.length) onDataChanged();
     } catch (err) {
       setMessages((m) => [
@@ -149,6 +180,42 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     } finally {
       setSending(false);
     }
+    if (reply && (speakOn || viaVoice)) await play(reply.id, reply.content);
+  }
+  const sendRef = useRef(send);
+  useEffect(() => {
+    sendRef.current = send;
+  });
+
+  // Hands-free: "Jarvis, …" wake word, then keep talking.
+  const [handsFree, setHandsFree] = useState<HandsFreeState>("off");
+  const [heard, setHeard] = useState("");
+  const stopHandsFree = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    speakRef.current = speakOn || handsFree !== "off";
+  }, [speakOn, handsFree]);
+  useEffect(() => () => stopHandsFree.current?.(), []);
+  function toggleHandsFree() {
+    setVoiceError(null);
+    if (stopHandsFree.current) {
+      stopHandsFree.current();
+      stopHandsFree.current = null;
+      setHeard("");
+      return;
+    }
+    stopListening.current?.();
+    stopHandsFree.current = startHandsFree({
+      onState: (st) => {
+        setHandsFree(st);
+        if (st === "sleeping" || st === "thinking") setHeard("");
+      },
+      onHeard: setHeard,
+      onError: (m) => {
+        setVoiceError(m);
+        stopHandsFree.current = null;
+      },
+      onCommand: (t) => sendRef.current(t, true),
+    });
   }
 
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -175,7 +242,15 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     <div className="flex h-full flex-col">
       <PageHeader
         title="Jarvis"
-        subtitle={listening ? "listening…" : sending ? "thinking…" : "online"}
+        subtitle={
+          listening || handsFree === "listening"
+            ? "listening…"
+            : sending
+              ? "thinking…"
+              : handsFree === "sleeping"
+                ? "hands-free · say \u201cJarvis\u201d"
+                : "online"
+        }
         right={
           <div className="flex items-center gap-3">
             {speakSupported && (
@@ -211,7 +286,23 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
                 </svg>
               </button>
             )}
-            <Orb size={28} pulse={sending || listening} />
+            {micSupported && (
+              <button
+                onClick={toggleHandsFree}
+                aria-label={handsFree !== "off" ? "Turn hands-free off" : "Turn hands-free on"}
+                title={handsFree !== "off" ? "Hands-free on: say \u201cJarvis\u201d" : "Hands-free (wake word)"}
+                className={cx(
+                  "rounded-full p-2 transition",
+                  handsFree !== "off" ? "bg-accent/15 text-accent" : "text-muted hover:text-slate-200",
+                )}
+              >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M3 14v-2a9 9 0 0 1 18 0v2" />
+                  <path d="M21 16a2 2 0 0 1-2 2h-1v-6h1a2 2 0 0 1 2 2zM3 16a2 2 0 0 0 2 2h1v-6H5a2 2 0 0 0-2 2z" />
+                </svg>
+              </button>
+            )}
+            <Orb size={28} pulse={sending || listening || handsFree === "listening" || handsFree === "thinking"} />
           </div>
         }
       />
@@ -329,6 +420,16 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
           )}
           {voiceError && (
             <p className="mb-2 text-xs text-red-300">{voiceError}</p>
+          )}
+          {handsFree !== "off" && (
+            <p className="mb-2 flex items-center gap-2 text-xs text-accent">
+              <span className={cx("h-2 w-2 rounded-full bg-accent", handsFree === "listening" && "animate-pulse")} />
+              {handsFree === "listening"
+                ? heard || "Listening…"
+                : handsFree === "thinking"
+                  ? "Thinking…"
+                  : "Hands-free is on. Say \u201cJarvis\u201d, then your request. Keep this window open."}
+            </p>
           )}
           <form
             onSubmit={(e) => {

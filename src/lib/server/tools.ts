@@ -1,5 +1,6 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { GoogleClient } from "./google";
 
 /** A tool Jarvis can call. `parameters` is plain JSON Schema, shared by every AI provider. */
 export interface ToolDef {
@@ -112,6 +113,66 @@ export const TOOLS: ToolDef[] = [
   },
 ];
 
+/** Extra tools available once the user connects Google. */
+export const GOOGLE_TOOLS: ToolDef[] = [
+  {
+    name: "list_calendar_events",
+    description:
+      "List events on the user's Google Calendar between two times. Today's and tomorrow's events are already in your context; use this for other dates.",
+    parameters: {
+      type: "object",
+      properties: {
+        time_min: { type: "string", description: `Start of range. ${isoDesc}` },
+        time_max: { type: "string", description: `End of range. ${isoDesc}` },
+      },
+      required: ["time_min", "time_max"],
+    },
+  },
+  {
+    name: "create_calendar_event",
+    description:
+      "Add an event to the user's Google Calendar (meetings, classes, appointments, time blocks). Default length is 1 hour.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        start: { type: "string", description: `Start time. ${isoDesc}` },
+        end: { type: "string", description: `End time, optional. ${isoDesc}` },
+        description: { type: "string" },
+        location: { type: "string" },
+      },
+      required: ["title", "start"],
+    },
+  },
+  {
+    name: "delete_calendar_event",
+    description: "Delete an event from the user's Google Calendar. Only when they clearly ask; use the event id from a listing.",
+    parameters: { type: "object", properties: { event_id: { type: "string" } }, required: ["event_id"] },
+  },
+  {
+    name: "search_emails",
+    description:
+      "Search the user's Gmail (read-only) with Gmail search syntax, e.g. 'is:unread newer_than:2d', 'from:college', 'subject:interview'. Returns sender, subject, date and a snippet.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        max_results: { type: "integer", description: "1-15, default 8" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "read_email",
+    description: "Read the full text of one email by id (from search_emails), e.g. to summarize it or pull out deadlines.",
+    parameters: { type: "object", properties: { email_id: { type: "string" } }, required: ["email_id"] },
+  },
+];
+
+export function toolsFor(google: GoogleClient | null): ToolDef[] {
+  return google ? [...TOOLS, ...GOOGLE_TOOLS] : TOOLS;
+}
+
 type Args = Record<string, unknown>;
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
@@ -130,7 +191,16 @@ export interface ToolOutcome {
 }
 
 /** Runs a tool as the signed-in user. RLS guarantees it can only touch their own rows. */
-export async function runTool(db: SupabaseClient, name: string, args: Args): Promise<ToolOutcome> {
+export async function runTool(
+  db: SupabaseClient,
+  name: string,
+  args: Args,
+  google: GoogleClient | null = null,
+): Promise<ToolOutcome> {
+  if (GOOGLE_TOOLS.some((t) => t.name === name)) {
+    if (!google) throw new Error("Google isn't connected. Ask the user to connect it in Me → Google.");
+    return runGoogleTool(google, name, args);
+  }
   switch (name) {
     case "create_task": {
       const due_at = validDate(args.due_at) ?? null;
@@ -227,6 +297,35 @@ export async function runTool(db: SupabaseClient, name: string, args: Args): Pro
       if (error) throw error;
       return { result: { deleted: true }, label: "Forgot a memory" };
     }
+    default:
+      throw new Error(`Unknown tool ${name}`);
+  }
+}
+
+async function runGoogleTool(google: GoogleClient, name: string, args: Args): Promise<ToolOutcome> {
+  switch (name) {
+    case "list_calendar_events":
+      return { result: await google.listEvents(str(args.time_min)!, str(args.time_max)!) };
+    case "create_calendar_event": {
+      const start = validDate(args.start);
+      if (!start) throw new Error("start is required");
+      const ev = await google.createEvent({
+        title: str(args.title) ?? "Event",
+        start,
+        end: validDate(args.end),
+        description: str(args.description),
+        location: str(args.location),
+      });
+      return { result: ev, label: `Added to Calendar: ${ev.title}` };
+    }
+    case "delete_calendar_event":
+      return { result: await google.deleteEvent(str(args.event_id) ?? ""), label: "Removed a calendar event" };
+    case "search_emails": {
+      const max = Number(args.max_results) || 8;
+      return { result: await google.searchEmails(str(args.query) ?? "in:inbox", max), label: "Checked Gmail" };
+    }
+    case "read_email":
+      return { result: await google.readEmail(str(args.email_id) ?? "") };
     default:
       throw new Error(`Unknown tool ${name}`);
   }

@@ -39,4 +39,6 @@ export interface Profile {
   display_name: string | null;
   about: string | null;
   timezone: string;
+  briefing_enabled?: boolean;
+  briefing_time?: string; // "08:00:00"
 }

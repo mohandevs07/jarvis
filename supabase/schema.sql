@@ -8,8 +8,17 @@ create table if not exists public.profiles (
   display_name text,
   about text,                       -- free text Jarvis reads: who you are, goals, how you like to be talked to
   timezone text not null default 'UTC',
+  briefing_enabled boolean not null default true,  -- daily morning briefing notification
+  briefing_time time not null default '08:00',      -- local time in `timezone`
+  last_briefing_on date,                            -- local date of the last briefing sent
   created_at timestamptz not null default now()
 );
+
+-- Columns added after v1 (no-op on a fresh install)
+alter table public.profiles
+  add column if not exists briefing_enabled boolean not null default true,
+  add column if not exists briefing_time time not null default '08:00',
+  add column if not exists last_briefing_on date;
 
 -- Create a profile automatically when a user signs up
 create or replace function public.handle_new_user()
@@ -85,6 +94,16 @@ create table if not exists public.push_subscriptions (
   user_agent text,
   created_at timestamptz not null default now()
 );
+
+-- ---------- Google connection (v2). Server-only: no browser policy on purpose ----------
+create table if not exists public.google_connections (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  email text,
+  refresh_token text not null,
+  scopes text,
+  created_at timestamptz not null default now()
+);
+alter table public.google_connections enable row level security;
 
 -- ---------- API access ----------
 -- Newer Supabase projects don't expose new tables to the API automatically.

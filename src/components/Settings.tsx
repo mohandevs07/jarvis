@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
 import type { Memory, Profile } from "@/lib/types";
+import BriefingCard from "./BriefingCard";
+import GoogleCard from "./GoogleCard";
 import NotificationToggle from "./NotificationToggle";
 import { Button, Card, Input, PageHeader, SectionTitle, Select, Textarea } from "./ui";
 
@@ -30,7 +32,7 @@ export default function Settings({ session }: { session: Session }) {
   useEffect(() => {
     const sb = supabase();
     sb.from("profiles")
-      .select("id, display_name, about, timezone")
+      .select("*")
       .eq("id", userId)
       .maybeSingle()
       .then(({ data }) =>
@@ -124,6 +126,12 @@ export default function Settings({ session }: { session: Session }) {
 
         <SectionTitle>Notifications</SectionTitle>
         <NotificationToggle />
+
+        <SectionTitle>Daily briefing</SectionTitle>
+        {profile && <BriefingCard profile={profile} onChange={setProfile} />}
+
+        <SectionTitle>Google</SectionTitle>
+        <GoogleCard />
 
         <SectionTitle>What Jarvis remembers · {memories.length}</SectionTitle>
         <Card className="space-y-2">

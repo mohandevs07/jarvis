@@ -1,6 +1,6 @@
 import "server-only";
 import { GoogleGenAI, type Content } from "@google/genai";
-import { TOOLS } from "./tools";
+import { TOOLS, type ToolDef } from "./tools";
 
 /**
  * Jarvis's "brain". Tries each model in AI_MODELS in order and falls back to the next one
@@ -36,6 +36,10 @@ export async function runAgent(opts: {
   system: string;
   history: Turn[];
   runTool: ToolRunner;
+  /** Plain text generation without tools (e.g. the morning briefing). */
+  noTools?: boolean;
+  /** Which tools the model may call. Defaults to the core task/reminder/memory tools. */
+  tools?: ToolDef[];
 }): Promise<AgentResult> {
   const models = (process.env.AI_MODELS || DEFAULT_MODELS)
     .split(",")
@@ -88,7 +92,7 @@ export async function runAgent(opts: {
 
 let gemini: GoogleGenAI | null = null;
 
-async function runGemini(model: string, { system, history, runTool }: Parameters<typeof runAgent>[0]) {
+async function runGemini(model: string, { system, history, runTool, noTools, tools = TOOLS }: Parameters<typeof runAgent>[0]) {
   // No SDK retries: a busy model should fail fast so we can move to the next one.
   gemini ??= new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY!,
@@ -100,9 +104,9 @@ async function runGemini(model: string, { system, history, runTool }: Parameters
   }));
   const config = {
     systemInstruction: system,
-    tools: [
+    tools: noTools ? undefined : [
       {
-        functionDeclarations: TOOLS.map((t) => ({
+        functionDeclarations: tools.map((t) => ({
           name: t.name,
           description: t.description,
           parametersJsonSchema: t.parameters,
@@ -139,12 +143,12 @@ interface OAIMessage {
   tool_call_id?: string;
 }
 
-async function runGroq(model: string, { system, history, runTool }: Parameters<typeof runAgent>[0]) {
+async function runGroq(model: string, { system, history, runTool, noTools, tools = TOOLS }: Parameters<typeof runAgent>[0]) {
   const messages: OAIMessage[] = [
     { role: "system", content: system },
     ...history.map((t) => ({ role: t.role, content: t.content }) as OAIMessage),
   ];
-  const tools = TOOLS.map((t) => ({
+  const toolDefs = tools.map((t) => ({
     type: "function",
     function: { name: t.name, description: t.description, parameters: t.parameters },
   }));
@@ -156,7 +160,9 @@ async function runGroq(model: string, { system, history, runTool }: Parameters<t
         Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ model, messages, tools, tool_choice: "auto", temperature: 0.7 }),
+      body: JSON.stringify(
+        noTools ? { model, messages, temperature: 0.8 } : { model, messages, tools: toolDefs, tool_choice: "auto", temperature: 0.7 },
+      ),
       signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Groq ${res.status}: ${(await res.text()).slice(0, 300)}`);

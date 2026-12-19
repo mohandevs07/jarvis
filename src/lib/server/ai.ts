@@ -73,7 +73,7 @@ export async function runAgent(opts: {
       const text =
         provider === "gemini" ? await runGemini(model, tracked) : await runGroq(model, tracked);
       cooldownUntil.delete(entry);
-      return { text: text.trim() || "Done.", model: entry };
+      return { text: text.trim() || "Done, sir.", model: entry };
     } catch (err) {
       lastError = err;
       cooldownUntil.set(entry, Date.now() + COOLDOWN_MS);

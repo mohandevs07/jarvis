@@ -144,7 +144,10 @@ ${emails || "(none)"}`
   });
 
   // Keep it in the chat so they can reply to it.
-  await db.from("messages").insert({ user_id: p.id, role: "assistant", content: text });
+  const row = { user_id: p.id, role: "assistant", content: text };
+  // `kind` arrives with v3.sql; fall back if it hasn't been run yet.
+  const { error: kindErr } = await db.from("messages").insert({ ...row, kind: "briefing" });
+  if (kindErr) await db.from("messages").insert(row);
 
   const firstLine =
     text

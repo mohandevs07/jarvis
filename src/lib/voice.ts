@@ -142,3 +142,110 @@ export async function speak(text: string, pref: VoicePref = getVoicePref()): Pro
 export function stopSpeaking() {
   if (canSpeak()) speechSynthesis.cancel();
 }
+
+/* ---------- Hands-free: "Jarvis, …" wake word + follow-up conversation ---------- */
+
+export type HandsFreeState = "sleeping" | "listening" | "thinking" | "speaking" | "off";
+
+const WAKE = /\b(?:hey\s+|ok\s+|okay\s+)?(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis)\b[\s,.!?:-]*/i;
+const FOLLOW_UP_MS = 8000;
+
+/**
+ * Listens continuously while the app is open. Say "Jarvis" (alone or followed by a request).
+ * After Jarvis answers, you have a few seconds to keep talking without the wake word.
+ * The mic pauses while Jarvis thinks and speaks, so it never hears itself.
+ * Returns stop().
+ */
+export function startHandsFree(opts: {
+  onCommand: (text: string) => Promise<void>;
+  onState: (s: HandsFreeState) => void;
+  onHeard?: (text: string) => void;
+  onError: (message: string) => void;
+}): () => void {
+  const Found = recognitionCtor();
+  if (!Found) {
+    opts.onError("Hands-free needs Chrome or Edge.");
+    return () => {};
+  }
+  const Ctor: RecognitionCtor = Found;
+  let active = true;
+  let busy = false;
+  let awakeUntil = 0; // follow-up window: no wake word needed until this time
+  let rec: Recognition | null = null;
+
+  const setState = (s: HandsFreeState) => opts.onState(s);
+  const awake = () => Date.now() < awakeUntil;
+
+  async function handle(command: string) {
+    busy = true;
+    rec?.abort();
+    setState("thinking");
+    try {
+      await opts.onCommand(command);
+    } finally {
+      busy = false;
+      awakeUntil = Date.now() + FOLLOW_UP_MS;
+      if (active) begin();
+    }
+  }
+
+  function begin() {
+    if (!active || busy) return;
+    const r = new Ctor();
+    rec = r;
+    r.lang = navigator.language || "en-IN";
+    r.interimResults = true;
+    r.continuous = true;
+    setState(awake() ? "listening" : "sleeping");
+    r.onresult = (e) => {
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const res = e.results[i];
+        const text = res[0].transcript.trim();
+        if (!res.isFinal) {
+          if (WAKE.test(text) || awake()) {
+            setState("listening");
+            opts.onHeard?.(text.replace(WAKE, "").trim());
+          }
+          continue;
+        }
+        const m = text.match(WAKE);
+        if (m) {
+          const command = text.slice((m.index ?? 0) + m[0].length).trim();
+          if (command.length > 1) return void handle(command);
+          // Just "Jarvis": wait for the request.
+          awakeUntil = Date.now() + FOLLOW_UP_MS;
+          setState("listening");
+          speak("Yes?").catch(() => {});
+        } else if (awake() && text.length > 1) {
+          return void handle(text);
+        } else {
+          setState("sleeping");
+        }
+      }
+    };
+    r.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        active = false;
+        setState("off");
+        opts.onError("Microphone access was blocked. Allow it in your browser settings.");
+      }
+    };
+    // Chrome ends continuous sessions now and then; quietly start again.
+    r.onend = () => {
+      if (rec === r && active && !busy) setTimeout(begin, 250);
+    };
+    try {
+      r.start();
+    } catch {
+      setTimeout(begin, 500);
+    }
+  }
+
+  begin();
+  return () => {
+    active = false;
+    rec?.abort();
+    rec = null;
+    setState("off");
+  };
+}

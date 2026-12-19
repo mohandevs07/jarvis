@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { sendDueBriefings } from "@/lib/server/briefing";
+import { sendNudges } from "@/lib/server/nudges";
 import { pushToUser } from "@/lib/server/push";
 import { adminClient, errorResponse } from "@/lib/server/supabase";
 
@@ -7,7 +8,7 @@ export const maxDuration = 60;
 
 /**
  * Called every minute by Supabase pg_cron (see supabase/cron.sql).
- * Sends every reminder that is due and not yet sent, then any morning briefings that are due.
+ * Sends every reminder that is due and not yet sent, any morning briefings that are due, and proactive nudges.
  */
 export async function POST(req: Request) {
   try {
@@ -26,7 +27,11 @@ export async function POST(req: Request) {
       console.error("[jarvis] briefings failed", err);
       return 0;
     });
-    if (!due?.length) return Response.json({ sent: 0, briefings });
+    const nudges = await sendNudges(db).catch((err) => {
+      console.error("[jarvis] nudges failed", err);
+      return 0;
+    });
+    if (!due?.length) return Response.json({ sent: 0, briefings, nudges });
 
     // Claim the reminders first so an overlapping run can't send them twice.
     const { data: claimed, error: claimError } = await db
@@ -52,7 +57,7 @@ export async function POST(req: Request) {
         console.error("[jarvis] reminder push failed", r.id, err);
       }
     }
-    return Response.json({ due: due.length, sent, briefings });
+    return Response.json({ due: due.length, sent, briefings, nudges });
   } catch (err) {
     return errorResponse(err);
   }

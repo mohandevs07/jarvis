@@ -7,6 +7,7 @@ import type { Memory, Profile } from "@/lib/types";
 import BriefingCard from "./BriefingCard";
 import GoogleCard from "./GoogleCard";
 import VoiceCard from "./VoiceCard";
+import LaptopCard from "./LaptopCard";
 import NotificationToggle from "./NotificationToggle";
 import { Button, Card, Input, PageHeader, SectionTitle, Select, Textarea } from "./ui";
 
@@ -130,6 +131,9 @@ export default function Settings({ session }: { session: Session }) {
 
         <SectionTitle>Daily briefing</SectionTitle>
         {profile && <BriefingCard profile={profile} onChange={setProfile} />}
+
+        <SectionTitle>Laptop</SectionTitle>
+        <LaptopCard />
 
         <SectionTitle>Voice</SectionTitle>
         <VoiceCard />

@@ -33,3 +33,21 @@ The helper only does a fixed list of things (apps, links, YouTube, volume, media
 - Use Chrome or Edge, and keep the Jarvis window open (it can be behind other windows).
 - Allow the microphone when asked.
 - Wear earphones if you can, so Jarvis doesn't hear itself.
+
+## 6. Laptop speaks briefings and nudges (v3.1)
+The helper can read your morning briefing and nudges out loud, even when the Jarvis app is closed.
+1. Run `supabase/v4.sql` in the Supabase SQL Editor.
+2. Download the new `jarvis-helper.py` (Me → Laptop → Pair, or `/jarvis-helper.py` on your Jarvis site) and replace the old file.
+3. Restart the helper in PowerShell, from the folder with the file:
+   ```
+   Stop-Process -Name pythonw -ErrorAction SilentlyContinue
+   Start-Process pythonw jarvis-helper.py
+   ```
+4. Test the voice: `python jarvis-helper.py --say "Good morning, sir"`
+   - See the voices on this laptop: `python jarvis-helper.py --voices`
+   - Pick one: `python jarvis-helper.py --voice "Microsoft David Desktop"`
+   - Speed from -10 to 10: `python jarvis-helper.py --rate 1`
+   Then restart the helper (step 3).
+
+Use the **🔊 Speaks aloud / 🔇 Silent** button in Me → Laptop to turn it on or off per laptop.
+If the laptop was off, the briefing is still read when it turns on, as long as that's within 12 hours. Nudges older than 30 minutes are skipped.

@@ -232,7 +232,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         d.info?.listening && d.last_seen && Date.now() - new Date(d.last_seen).getTime() < 20_000,
     );
     if (laptopHears) {
-      setVoiceError("Your laptop is already listening for \"Jarvis\" (even with this app closed), so just talk. Hands-free here would answer twice.");
+      setVoiceError("Your laptop is already listening for \"Hey Jarvis\" (even with this app closed), so just talk. Hands-free here would answer twice.");
       return;
     }
     stopHandsFree.current = startHandsFree({

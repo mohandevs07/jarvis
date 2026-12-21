@@ -42,7 +42,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.5"
+VERSION = "1.6"
 APP_URL = "https://jarvis-lake-zeta.vercel.app"  # where updates come from
 UPDATE_EVERY = 6 * 3600
 ANNOUNCE_EVERY = 10
@@ -964,7 +964,16 @@ def check_update(cfg):
         return
     os.replace(tmp, me)
     print(f"[jarvis] updated to {m.group(1)}, restarting…")
-    os.execv(sys.executable, [sys.executable, str(me)])
+    restart_self(me)
+
+
+def restart_self(script):
+    """Starts the (new) helper again. Windows doesn't quote arguments for execv, so paths with a
+    space (like C:\\Users\\First Last) break it; start a fresh process there instead."""
+    if IS_WIN:
+        subprocess.Popen([sys.executable, str(script)] + sys.argv[1:])
+        sys.exit(0)
+    os.execv(sys.executable, [sys.executable, str(script)] + sys.argv[1:])
 
 
 # ---------------------------------------------------------------- main loop

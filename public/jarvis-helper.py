@@ -42,7 +42,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.3"
+VERSION = "1.4"
 APP_URL = "https://jarvis-lake-zeta.vercel.app"  # where updates come from
 UPDATE_EVERY = 6 * 3600
 ANNOUNCE_EVERY = 10
@@ -360,7 +360,7 @@ class Listener:
         ring = collections.deque(maxlen=8)  # last 2 s, so "Jarvis, open notepad" in one breath isn't cut
         with sd.RawInputStream(samplerate=RATE, blocksize=BLOCK, dtype="int16", channels=1, callback=self._audio):
             LISTEN.update(state="listening", error=None)
-            print('[jarvis] listening for "Jarvis"…')
+            print('[jarvis] listening for "Jarvis"… (what it hears is shown below as "(mic) …")')
             while True:
                 block = self.q.get()
                 ring.append(block)
@@ -376,6 +376,8 @@ class Listener:
                     continue
                 if rec.AcceptWaveform(block):
                     heard = json.loads(rec.Result()).get("text", "")
+                    if heard:
+                        print(f"[jarvis] (mic) {heard}")  # what the offline model understood
                 else:
                     heard = json.loads(rec.PartialResult()).get("partial", "")
                 if heard and WAKE.search(heard):

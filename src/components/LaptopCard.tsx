@@ -108,7 +108,7 @@ export default function LaptopCard() {
                   {d.name}
                   {d.info?.os && <span className="truncate text-xs text-muted">· {d.info.os}</span>}
                   {d.info?.full_control && <span className="rounded bg-amber-500/15 px-1.5 text-[10px] text-amber-300">full control</span>}
-                  {on && d.info?.listening && <span className="rounded bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">🎤 hears &ldquo;Jarvis&rdquo;</span>}
+                  {on && d.info?.listening && <span className="rounded bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">🎤 hears &ldquo;Hey Jarvis&rdquo;</span>}
                 </div>
                 <div className="text-xs text-muted">{on ? "Online, ready for commands" : d.last_seen ? "Offline: start Jarvis Helper" : "Waiting for the helper to connect…"}</div>
                 {on && d.info?.listen_error && <div className="text-xs text-amber-300">Listening problem: {d.info.listen_error}</div>}

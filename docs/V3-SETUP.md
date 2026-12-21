@@ -67,30 +67,33 @@ python jarvis-helper.py --full-control on     # or off
 ```
 Safety: Jarvis refuses typing, commands, files, closing apps and power actions in any reply where it has just read an email or web page, so hidden instructions there can't take over your laptop. Files are only created or opened inside your user folder.
 
-## 8. Talk to Jarvis with the app closed (helper 1.3)
+## 8. Talk to Jarvis with the app closed (helper 1.5)
 
-The laptop helper can listen for "Jarvis" by itself, so you can talk to it with the Jarvis app and Chrome closed.
+The laptop helper can listen for **"Hey Jarvis"** by itself, so you can talk to it with the Jarvis app and Chrome closed.
 
-1. The helper updates itself to 1.3 within 6 hours. To get it now, restart it.
+1. Restart the helper. It updates itself to 1.5.
 2. In PowerShell, in the folder with `jarvis-helper.py`, run this once:
    ```
    python jarvis-helper.py --listen on
    ```
-   This installs two free packages (`vosk`, `sounddevice`) and downloads a 40 MB offline speech model.
+   This installs free packages (`openwakeword`, `sounddevice`) and a tiny offline "Hey Jarvis" model.
 3. Restart the helper:
    ```
-   Stop-Process -Name pythonw -ErrorAction SilentlyContinue; Start-Process pythonw jarvis-helper.py
+   Stop-Process -Name pythonw
+   Start-Process pythonw jarvis-helper.py
    ```
-4. Wait about 30 seconds. **Me → Laptop** should show **🎤 hears "Jarvis"**.
+4. Wait about 30 seconds. **Me → Laptop** should show **🎤 hears "Hey Jarvis"**.
 
 How to use it:
-- Say "Jarvis" and it chimes. Then say your request, or say it all in one go: "Jarvis, open Notepad and type hello".
-- It answers out loud. For about 7 seconds afterwards you can keep talking without saying "Jarvis".
-- Say "Jarvis" while it's talking to cut it off. "Jarvis, stop" just makes it go quiet.
+- Say "Hey Jarvis" and it chimes. Then say your request, or say it all in one go: "Hey Jarvis, open Notepad and type hello".
+- It answers out loud. For about 7 seconds afterwards you can keep talking without the wake word.
+- Say "Hey Jarvis" while it's talking to cut it off. "Hey Jarvis, stop" just makes it go quiet.
 - Everything also shows in the app's chat history.
 
-Privacy: the wake word is detected offline on the laptop. Audio leaves the laptop only after you say "Jarvis", and only that one request is sent. Speech-to-text uses your free Groq key (Whisper), with Gemini as a backup.
+To see what it hears, run `python jarvis-helper.py` in a visible window. It prints how sure it is each time it hears something like "Hey Jarvis".
+
+Privacy: the wake word is detected offline on the laptop. Audio leaves the laptop only after you say "Hey Jarvis", and only that one request is sent. Speech-to-text uses your free Groq key (Whisper), with Gemini as a backup.
 
 If it can't hear you, go to Windows **Settings → Privacy & security → Microphone** and turn on **Let desktop apps access your microphone**.
 
-To turn it off, run `python jarvis-helper.py --listen off` and restart the helper.
+To turn it off, run `python jarvis-helper.py --listen off` and restart the helper. The app's 🎧 hands-free works again.

@@ -114,11 +114,35 @@ export function setVoicePref(p: VoicePref) {
   localStorage.setItem(PREF_KEY, JSON.stringify(p));
 }
 
-/** Speaks text; resolves when it finishes or is stopped. */
+let speakToken = 0;
+
+/** Splits text into sentence-sized pieces. Chrome stops long utterances after ~15 s without telling us. */
+function chunks(text: string, max = 180): string[] {
+  const parts = text.match(/[^.!?;:\n]+[.!?;:]*|\n+/g) ?? [text];
+  const out: string[] = [];
+  let cur = "";
+  for (const raw of parts) {
+    const p = raw.trim();
+    if (!p) continue;
+    if ((cur + " " + p).length > max && cur) {
+      out.push(cur);
+      cur = p;
+    } else cur = cur ? `${cur} ${p}` : p;
+    while (cur.length > max) {
+      const cut = cur.lastIndexOf(" ", max) > 40 ? cur.lastIndexOf(" ", max) : max;
+      out.push(cur.slice(0, cut));
+      cur = cur.slice(cut).trim();
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** Speaks text; resolves when it finishes, is stopped, or gets stuck (never hangs). */
 export async function speak(text: string, pref: VoicePref = getVoicePref()): Promise<void> {
   if (!canSpeak()) return;
   stopSpeaking();
-  const utter = new SpeechSynthesisUtterance(toSpeech(text));
+  const token = ++speakToken;
   const lang = navigator.language || "en-IN";
   const list = await voices();
   // The chosen voice, else a natural-sounding voice in the user's language, then any English one.
@@ -128,18 +152,32 @@ export async function speak(text: string, pref: VoicePref = getVoicePref()): Pro
     list.find((v) => v.lang === lang) ??
     list.find((v) => v.lang.startsWith("en") && /natural|neural|google/i.test(v.name)) ??
     list.find((v) => v.lang.startsWith("en"));
-  if (pick) utter.voice = pick;
-  utter.lang = pick?.lang ?? lang;
-  utter.rate = pref.rate;
-  utter.pitch = pref.pitch;
-  return new Promise((resolve) => {
-    utter.onend = () => resolve();
-    utter.onerror = () => resolve();
-    speechSynthesis.speak(utter);
-  });
+  // Chrome sometimes ignores speak() right after cancel(); a short pause avoids that.
+  await new Promise((r) => setTimeout(r, 60));
+  for (const piece of chunks(toSpeech(text))) {
+    if (token !== speakToken) return; // stopped or replaced
+    const utter = new SpeechSynthesisUtterance(piece);
+    if (pick) utter.voice = pick;
+    utter.lang = pick?.lang ?? lang;
+    utter.rate = pref.rate;
+    utter.pitch = pref.pitch;
+    await new Promise<void>((resolve) => {
+      // Safety net: if the browser never fires onend, move on anyway.
+      const limit = setTimeout(done, 4000 + (piece.length * 110) / Math.max(pref.rate, 0.5));
+      function done() {
+        clearTimeout(limit);
+        resolve();
+      }
+      utter.onend = done;
+      utter.onerror = done;
+      speechSynthesis.speak(utter);
+      if (speechSynthesis.paused) speechSynthesis.resume();
+    });
+  }
 }
 
 export function stopSpeaking() {
+  speakToken++;
   if (canSpeak()) speechSynthesis.cancel();
 }
 
@@ -147,13 +185,16 @@ export function stopSpeaking() {
 
 export type HandsFreeState = "sleeping" | "listening" | "thinking" | "speaking" | "off";
 
-const WAKE = /\b(?:hey\s+|ok\s+|okay\s+)?(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis)\b[\s,.!?:-]*/i;
-const FOLLOW_UP_MS = 8000;
+const WAKE = /\b(?:hey\s+|ok\s+|okay\s+|hi\s+)?(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis|jarwis|jaavis|travis)\b[\s,.!?:-]*/i;
+const FOLLOW_UP_MS = 10_000;
+const COMMAND_SILENCE_MS = 1400; // after the wake word, wait this long for silence before acting
+const WATCHDOG_MS = 8000;
 
 /**
  * Listens continuously while the app is open. Say "Jarvis" (alone or followed by a request).
  * After Jarvis answers, you have a few seconds to keep talking without the wake word.
  * The mic pauses while Jarvis thinks and speaks, so it never hears itself.
+ * A watchdog restarts the mic whenever the browser silently stops it.
  * Returns stop().
  */
 export function startHandsFree(opts: {
@@ -170,27 +211,55 @@ export function startHandsFree(opts: {
   const Ctor: RecognitionCtor = Found;
   let active = true;
   let busy = false;
+  let running = false; // recognition is actually started
   let awakeUntil = 0; // follow-up window: no wake word needed until this time
   let rec: Recognition | null = null;
+  let pending = ""; // command text heard so far (after the wake word)
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastEvent = Date.now();
 
   const setState = (s: HandsFreeState) => opts.onState(s);
   const awake = () => Date.now() < awakeUntil;
 
   async function handle(command: string) {
+    if (busy) return;
     busy = true;
-    rec?.abort();
+    pending = "";
+    if (pendingTimer) clearTimeout(pendingTimer);
+    stopRec();
     setState("thinking");
     try {
       await opts.onCommand(command);
+    } catch {
+      /* the chat shows the error */
     } finally {
       busy = false;
       awakeUntil = Date.now() + FOLLOW_UP_MS;
-      if (active) begin();
+      if (active) setTimeout(begin, 150);
+    }
+  }
+
+  // Act once the person stops talking, so "Jarvis … open notepad and type hello" isn't cut short.
+  function queue(command: string, final: boolean) {
+    pending = command;
+    opts.onHeard?.(command);
+    if (pendingTimer) clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(() => pending.length > 1 && handle(pending), final ? COMMAND_SILENCE_MS / 2 : COMMAND_SILENCE_MS);
+  }
+
+  function stopRec() {
+    const r = rec;
+    rec = null;
+    running = false;
+    try {
+      r?.abort();
+    } catch {
+      /* already stopped */
     }
   }
 
   function begin() {
-    if (!active || busy) return;
+    if (!active || busy || running) return;
     const r = new Ctor();
     rec = r;
     r.lang = navigator.language || "en-IN";
@@ -198,54 +267,89 @@ export function startHandsFree(opts: {
     r.continuous = true;
     setState(awake() ? "listening" : "sleeping");
     r.onresult = (e) => {
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const res = e.results[i];
-        const text = res[0].transcript.trim();
-        if (!res.isFinal) {
-          if (WAKE.test(text) || awake()) {
-            setState("listening");
-            opts.onHeard?.(text.replace(WAKE, "").trim());
-          }
-          continue;
-        }
-        const m = text.match(WAKE);
-        if (m) {
-          const command = text.slice((m.index ?? 0) + m[0].length).trim();
-          if (command.length > 1) return void handle(command);
+      if (rec !== r || busy) return;
+      lastEvent = Date.now();
+      // Look at everything heard in this session, so a wake word split across results still counts.
+      let all = "";
+      let lastFinal = true;
+      for (let i = 0; i < e.results.length; i++) {
+        all += " " + e.results[i][0].transcript;
+        lastFinal = e.results[i].isFinal;
+      }
+      all = all.trim();
+      const m = [...all.matchAll(new RegExp(WAKE, "gi"))].pop();
+      if (m) {
+        const command = all.slice((m.index ?? 0) + m[0].length).trim();
+        setState("listening");
+        if (command.length > 1) queue(command, lastFinal);
+        else if (lastFinal && !awake()) {
           // Just "Jarvis": wait for the request.
           awakeUntil = Date.now() + FOLLOW_UP_MS;
-          setState("listening");
-          speak("Yes?").catch(() => {});
-        } else if (awake() && text.length > 1) {
-          return void handle(text);
-        } else {
-          setState("sleeping");
+          opts.onHeard?.("");
+          stopRec();
+          speak("Yes?").finally(() => active && !busy && setTimeout(begin, 100));
         }
+      } else if (awake()) {
+        const latest = e.results[e.results.length - 1];
+        const text = latest[0].transcript.trim();
+        if (text.length > 1) {
+          setState("listening");
+          queue(text, latest.isFinal);
+        }
+      } else if (lastFinal) {
+        setState("sleeping");
       }
     };
     r.onerror = (e) => {
+      if (rec !== r) return;
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         active = false;
         setState("off");
         opts.onError("Microphone access was blocked. Allow it in your browser settings.");
+      } else if (e.error === "audio-capture") {
+        opts.onError("No microphone found. Check that one is connected.");
       }
     };
-    // Chrome ends continuous sessions now and then; quietly start again.
+    // Chrome ends continuous sessions now and then (silence, network blips); quietly start again.
     r.onend = () => {
-      if (rec === r && active && !busy) setTimeout(begin, 250);
+      if (rec !== r) return;
+      running = false;
+      rec = null;
+      if (active && !busy) setTimeout(begin, 250);
     };
     try {
       r.start();
+      running = true;
+      lastEvent = Date.now();
     } catch {
-      setTimeout(begin, 500);
+      rec = null;
+      running = false;
+      setTimeout(begin, 800);
     }
   }
+
+  // Watchdog: some browsers stop listening without firing onend. Restart if we've gone quiet.
+  const watchdog = setInterval(() => {
+    if (!active || busy) return;
+    if (!running) begin();
+    else if (Date.now() - lastEvent > 60_000) {
+      stopRec();
+      begin();
+    }
+  }, WATCHDOG_MS);
+
+  // Coming back to the tab/window: make sure the mic is on.
+  const onVisible = () => !document.hidden && active && !busy && !running && begin();
+  document.addEventListener("visibilitychange", onVisible);
 
   begin();
   return () => {
     active = false;
-    rec?.abort();
-    rec = null;
+    clearInterval(watchdog);
+    if (pendingTimer) clearTimeout(pendingTimer);
+    document.removeEventListener("visibilitychange", onVisible);
+    stopRec();
+    stopSpeaking();
     setState("off");
   };
 }

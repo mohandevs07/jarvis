@@ -6,14 +6,17 @@ Run it:   python jarvis-helper.py
 First run asks for the pairing code from Jarvis (Me -> Laptop -> Pair this laptop).
 Start automatically with Windows:   python jarvis-helper.py --startup
 Forget the pairing:                 python jarvis-helper.py --reset
+Full control (any PowerShell cmd):  python jarvis-helper.py --full-control on   (off to disable)
 Hear the voices you can pick:       python jarvis-helper.py --voices
 Test the voice:                     python jarvis-helper.py --say "Good morning, sir"
 
 It also reads your morning briefing and heads-up nudges out loud, even when the
 Jarvis app is closed (turn this off per laptop in Me -> Laptop).
 
-Safety: it only does a fixed list of things (open apps and links, YouTube, volume,
-media keys, status, lock). It never runs commands sent from the internet.
+Safety: by default it only does a fixed list of things (apps, links, typing, shortcuts,
+volume, brightness, Wi-Fi, Bluetooth, power, files in your home folder, screenshots).
+Running any PowerShell command needs "full control", which is OFF until you turn it on.
+It updates itself from your Jarvis site when a new version comes out.
 Needs only Python 3.8+ (no extra packages).
 """
 
@@ -33,10 +36,12 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.1"
+VERSION = "1.2"
+APP_URL = "https://jarvis-lake-zeta.vercel.app"  # where updates come from
+UPDATE_EVERY = 6 * 3600
 ANNOUNCE_EVERY = 10
 CONFIG = Path.home() / ".jarvis-helper.json"
-POLL_SECONDS = 2
+POLL_SECONDS = 1.5
 INFO_EVERY = 30
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -365,20 +370,334 @@ def system_status(_args=None):
     return info
 
 
+
+# --- Windows input: typing and key combos (SendInput) ----------------------------
+
+if IS_WIN:
+    from ctypes import wintypes
+
+    ULONG_PTR = ctypes.c_size_t
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    def _send(inputs):
+        arr = (INPUT * len(inputs))(*inputs)
+        ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+    def _key(vk=0, scan=0, flags=0):
+        i = INPUT()
+        i.type = 1  # INPUT_KEYBOARD
+        i.u.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+        return i
+
+KEYUP, UNICODE = 0x0002, 0x0004
+VK = {
+    "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "windows": 0x5B,
+    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B, "space": 0x20,
+    "backspace": 0x08, "delete": 0x2E, "del": 0x2E, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "insert": 0x2D, "printscreen": 0x2C, "capslock": 0x14,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+}
+
+
+def type_text(args):
+    text = str(args.get("text", ""))
+    if not text:
+        raise ValueError("What should I type?")
+    if not IS_WIN:
+        raise ValueError("Typing is supported on Windows for now.")
+    time.sleep(float(args.get("delay", 1.2)))  # let a just-opened window come to the front
+    text = text.replace("\\n", "\n").replace("\r\n", "\n")
+    for ch in text[:5000]:
+        if ch == "\n":
+            _send([_key(0x0D), _key(0x0D, flags=KEYUP)])
+        else:
+            code = ord(ch)
+            if code > 0xFFFF:  # characters outside the basic plane go as surrogate pairs
+                code -= 0x10000
+                units = [0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)]
+            else:
+                units = [code]
+            for u in units:
+                _send([_key(0, u, UNICODE), _key(0, u, UNICODE | KEYUP)])
+        time.sleep(0.004)
+    return {"typed": len(text)}
+
+
+def press_keys(args):
+    combo = str(args.get("keys", "")).lower().replace(" ", "")
+    if not combo:
+        raise ValueError("Which keys?")
+    if not IS_WIN:
+        raise ValueError("Keyboard shortcuts are supported on Windows for now.")
+    codes = []
+    for part in combo.split("+"):
+        if part in VK:
+            codes.append(VK[part])
+        elif len(part) == 1 and part.isalnum():
+            codes.append(ord(part.upper()))
+        else:
+            raise ValueError(f"I don't know the key '{part}'.")
+    time.sleep(0.3)
+    _send([_key(c) for c in codes] + [_key(c, flags=KEYUP) for c in reversed(codes)])
+    return {"pressed": combo}
+
+
+# --- PowerShell helpers ------------------------------------------------------------
+
+def ps(script, env=None, timeout=30):
+    """Runs a fixed PowerShell script. Values are passed in environment variables, never pasted into code."""
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True, text=True, timeout=timeout, env=dict(os.environ, **(env or {})),
+        creationflags=0x08000000 if IS_WIN else 0,
+    )
+    if out.returncode != 0 and out.stderr.strip():
+        raise RuntimeError(out.stderr.strip().splitlines()[-1][:300])
+    return out.stdout.strip()
+
+
+RADIO_SCRIPT = r"""
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($t, $type) { $n = $asTask.MakeGenericMethod($type).Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$r = $radios | ? { $_.Kind -eq $env:JARVIS_KIND } | Select -First 1
+if (-not $r) { 'none'; exit }
+if ($env:JARVIS_STATE -ne 'status') { Await ($r.SetStateAsync($env:JARVIS_STATE)) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null; Start-Sleep -Milliseconds 400 }
+$r.State
+"""
+
+
+def _radio(kind, args):
+    state = str(args.get("state", "status")).lower()
+    if state not in ("on", "off", "status"):
+        raise ValueError("Say on, off or status.")
+    if not IS_WIN:
+        raise ValueError("This is supported on Windows for now.")
+    res = ps(RADIO_SCRIPT, {"JARVIS_KIND": kind, "JARVIS_STATE": {"on": "On", "off": "Off"}.get(state, "status")})
+    if res.strip().lower() == "none":
+        raise ValueError(f"No {kind} adapter found on this laptop.")
+    return {kind.lower(): res.strip().lower() or state}
+
+
+def wifi(args):
+    return _radio("WiFi", args)
+
+
+def bluetooth(args):
+    return _radio("Bluetooth", args)
+
+
+def brightness(args):
+    level = str(args.get("level", "")).strip().lower()
+    if not IS_WIN:
+        raise ValueError("Brightness control is supported on Windows laptops for now.")
+    current = ps("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select -First 1).CurrentBrightness")
+    if not current:
+        raise ValueError("This screen doesn't allow brightness control (external monitors usually don't).")
+    now = int(current)
+    target = {"up": now + 20, "down": now - 20}.get(level, int(level) if level.isdigit() else now)
+    target = max(0, min(100, target))
+    ps("(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods | Select -First 1).WmiSetBrightness(1, [int]$env:JARVIS_LEVEL)",
+       {"JARVIS_LEVEL": str(target)})
+    return {"brightness": target}
+
+
+def power(args):
+    mode = str(args.get("mode", "")).lower()
+    if not IS_WIN:
+        raise ValueError("Power control is supported on Windows for now.")
+    if mode == "sleep":
+        subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+        return {"power": "going to sleep"}
+    if mode in ("shutdown", "restart"):
+        subprocess.run(["shutdown", "/s" if mode == "shutdown" else "/r", "/t", "30", "/c", "Jarvis: shutting down in 30 seconds."])
+        return {"power": f"{mode} in 30 seconds (say 'cancel shutdown' to stop it)"}
+    if mode == "cancel":
+        subprocess.run(["shutdown", "/a"])
+        return {"power": "cancelled"}
+    raise ValueError("Power mode should be sleep, shutdown, restart or cancel.")
+
+
+PROCESS_NAMES = {
+    "chrome": "chrome", "google chrome": "chrome", "edge": "msedge", "firefox": "firefox", "brave": "brave",
+    "vs code": "Code", "vscode": "Code", "visual studio code": "Code", "code": "Code",
+    "notepad": "Notepad", "calculator": "CalculatorApp", "spotify": "Spotify", "whatsapp": "WhatsApp",
+    "word": "WINWORD", "excel": "EXCEL", "powerpoint": "POWERPNT", "outlook": "OUTLOOK",
+    "telegram": "Telegram", "discord": "Discord", "paint": "mspaint", "file explorer": "explorer",
+}
+
+
+def close_app(args):
+    name = str(args.get("name", "")).strip()
+    if not name:
+        raise ValueError("Which app?")
+    proc = PROCESS_NAMES.get(name.lower(), re.sub(r"[^\w.-]", "", name))
+    if proc.lower() in ("explorer", "jarvis-helper", "python", "pythonw", "powershell", "csrss", "winlogon", "svchost"):
+        raise ValueError(f"I won't close {name}; it's part of Windows or Jarvis itself.")
+    if IS_WIN:
+        out = subprocess.run(["taskkill", "/IM", f"{proc}.exe"], capture_output=True, text=True, creationflags=0x08000000)
+        if out.returncode != 0:
+            raise ValueError(f"{name} doesn't seem to be open.")
+    else:
+        subprocess.run(["pkill", "-i", proc])
+    return {"closed": name}
+
+
+def screenshot(_args):
+    if not IS_WIN:
+        raise ValueError("Screenshots are supported on Windows for now.")
+    folder = Path.home() / "Pictures" / "Jarvis"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / time.strftime("screenshot-%Y%m%d-%H%M%S.png")
+    ps("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+       "$b=[System.Windows.Forms.SystemInformation]::VirtualScreen;"
+       "$bmp=New-Object Drawing.Bitmap $b.Width,$b.Height;$g=[Drawing.Graphics]::FromImage($bmp);"
+       "$g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size);$bmp.Save($env:JARVIS_PATH)", {"JARVIS_PATH": str(path)})
+    return {"saved": str(path)}
+
+
+SPECIAL_DIRS = {"desktop": "Desktop", "documents": "Documents", "downloads": "Downloads", "pictures": "Pictures",
+                "music": "Music", "videos": "Videos", "home": ""}
+
+
+def home_path(raw, default_dir="Documents"):
+    """Resolves a path inside the user's home folder only (no system folders)."""
+    raw = str(raw or "").strip().strip('"')
+    if not raw:
+        raise ValueError("Which file or folder?")
+    home = Path.home()
+    first = re.split(r"[\\/]", raw)[0].lower()
+    if first in SPECIAL_DIRS:
+        rest = raw[len(first):].lstrip("\\/")
+        p = home / SPECIAL_DIRS[first] / rest
+    elif Path(raw).is_absolute():
+        p = Path(raw)
+    else:
+        p = home / default_dir / raw
+    p = p.resolve()
+    if home.resolve() not in [p, *p.parents]:
+        raise ValueError("For safety I only work with files inside your user folder.")
+    return p
+
+
+def create_file(args):
+    p = home_path(args.get("path"))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        stem, n = p.stem, 1
+        while p.exists():
+            p = p.with_name(f"{stem} ({n}){p.suffix}")
+            n += 1
+    p.write_text(str(args.get("text", "")).replace("\\n", "\n"), encoding="utf-8")
+    return {"created": str(p)}
+
+
+def open_path(args):
+    p = home_path(args.get("path"), default_dir="")
+    if not p.exists():
+        raise ValueError(f"I can't find {p}.")
+    launch(str(p))
+    return {"opened": str(p)}
+
+
+def clipboard(args):
+    text = str(args.get("text", ""))
+    if IS_WIN:
+        ps("Set-Clipboard -Value $env:JARVIS_TEXT", {"JARVIS_TEXT": text})
+    elif IS_MAC:
+        subprocess.run(["pbcopy"], input=text, text=True)
+    else:
+        raise ValueError("Clipboard is supported on Windows and Mac.")
+    return {"copied": len(text)}
+
+
+CFG_REF = {}  # the live config, so full control can be switched without restarting
+
+
+def run_command(args):
+    if not CFG_REF.get("full_control"):
+        raise ValueError("Full control is off. To allow any command, run on the laptop: python jarvis-helper.py --full-control on")
+    cmd = str(args.get("command", "")).strip()
+    if not cmd:
+        raise ValueError("Which command?")
+    shell = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd] if IS_WIN else ["bash", "-lc", cmd]
+    out = subprocess.run(shell, capture_output=True, text=True, timeout=30, cwd=str(Path.home()),
+                         creationflags=0x08000000 if IS_WIN else 0)
+    output = (out.stdout + ("\n" + out.stderr if out.stderr.strip() else "")).strip()
+    return {"exit_code": out.returncode, "output": output[-4000:] or "(no output)"}
+
+
 def system_info():
-    return {"os": f"{platform.system()} {platform.release()}", "helper": VERSION, "machine": platform.node()}
+    return {"os": f"{platform.system()} {platform.release()}", "helper": VERSION, "machine": platform.node(),
+            "full_control": bool(CFG_REF.get("full_control"))}
 
 
 ACTIONS = {
     "open_app": open_app,
+    "close_app": close_app,
     "open_url": open_url,
     "play_youtube": play_youtube,
     "search_web": search_web,
+    "type_text": type_text,
+    "press_keys": press_keys,
     "system_status": system_status,
     "volume": volume,
     "media": media,
+    "brightness": brightness,
+    "wifi": wifi,
+    "bluetooth": bluetooth,
+    "power": power,
     "lock_screen": lock_screen,
+    "screenshot": screenshot,
+    "create_file": create_file,
+    "open_path": open_path,
+    "clipboard": clipboard,
+    "run_command": run_command,
 }
+
+
+# ---------------------------------------------------------------- self-update
+
+def check_update(cfg):
+    """Downloads a newer jarvis-helper.py from your Jarvis site, checks it, swaps it in and restarts."""
+    url = (cfg.get("app") or APP_URL).rstrip("/") + "/jarvis-helper.py"
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+        code = urllib.request.urlopen(req, timeout=15).read().decode("utf-8")
+    except Exception:
+        return
+    m = re.search(r'^VERSION = "([\d.]+)"', code, re.M)
+    if not m or tuple(map(int, m.group(1).split("."))) <= tuple(map(int, VERSION.split("."))):
+        return
+    me = Path(__file__).resolve()
+    tmp = me.with_suffix(".new")
+    tmp.write_text(code, encoding="utf-8")
+    try:
+        compile(code, str(tmp), "exec")  # never swap in a broken file
+    except SyntaxError:
+        tmp.unlink(missing_ok=True)
+        return
+    os.replace(tmp, me)
+    print(f"[jarvis] updated to {m.group(1)}, restarting…")
+    os.execv(sys.executable, [sys.executable, str(me)])
 
 
 # ---------------------------------------------------------------- main loop
@@ -394,6 +713,19 @@ def main():
     if "--voices" in sys.argv:
         list_voices()
         return
+    if "--full-control" in sys.argv:
+        cfg = load_config() or pair()
+        i = sys.argv.index("--full-control")
+        on = (sys.argv[i + 1] if len(sys.argv) > i + 1 else "on").lower() in ("on", "yes", "true", "1")
+        cfg["full_control"] = on
+        CONFIG.write_text(json.dumps(cfg))
+        print("Full control is ON: Jarvis can run any PowerShell command on this laptop." if on
+              else "Full control is OFF: Jarvis can only use its built-in safe actions.")
+        print("The running helper picks this up within 30 seconds.")
+        return
+    if "--version" in sys.argv:
+        print(VERSION)
+        return
     if "--say" in sys.argv:
         i = sys.argv.index("--say")
         say(" ".join(sys.argv[i + 1:]) or "Good morning, sir. All systems are online.", load_config(), wait=True)
@@ -408,7 +740,10 @@ def main():
         say("Voice updated. How do I sound, sir?", cfg, wait=True)
         return
     cfg = load_config() or pair()
-    print("Jarvis Helper is running. Keep this window open (or use --startup). Ctrl+C to stop.")
+    CFG_REF.update(cfg)
+    check_update(cfg)
+    print(f"Jarvis Helper {VERSION} is running. Keep this window open (or use --startup). Ctrl+C to stop.")
+    last_update = time.time()
     last_info = 0.0
     last_announce = 0.0
     backoff = POLL_SECONDS
@@ -416,7 +751,15 @@ def main():
         try:
             info = None
             if time.time() - last_info > INFO_EVERY:
+                fresh = load_config()  # pick up --full-control / --voice changes without a restart
+                if fresh:
+                    cfg = fresh
+                    CFG_REF.clear()
+                    CFG_REF.update(cfg)
                 info, last_info = system_info(), time.time()
+            if time.time() - last_update > UPDATE_EVERY:
+                last_update = time.time()
+                check_update(cfg)
             commands = rpc(cfg, "device_poll", {"p_token": cfg["token"], "p_info": info}) or []
             backoff = POLL_SECONDS
             if time.time() - last_announce > ANNOUNCE_EVERY:

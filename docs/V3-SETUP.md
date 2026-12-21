@@ -51,3 +51,18 @@ The helper can read your morning briefing and nudges out loud, even when the Jar
 
 Use the **🔊 Speaks aloud / 🔇 Silent** button in Me → Laptop to turn it on or off per laptop.
 If the laptop was off, the briefing is still read when it turns on, as long as that's within 12 hours. Nudges older than 30 minutes are skipped.
+
+## 7. More laptop control + self-updating helper (v3.2)
+Download `jarvis-helper.py` one last time and restart it (step 3 above). From version 1.2 on, the helper **updates itself** from your Jarvis site within 6 hours of a new release, and right away when it starts.
+
+New things you can ask:
+- "open notepad and write a to z", "press ctrl+s", "close chrome"
+- "turn off Wi-Fi", "turn on Bluetooth", "brightness 60"
+- "take a screenshot", "open my Downloads folder", "create a file todo.txt with …", "copy this to my clipboard: …"
+- "put the laptop to sleep", "shut down" (it asks first, gives a 30-second warning, and "cancel shutdown" stops it)
+
+**Full control (optional):** lets Jarvis run any PowerShell command, for things the built-in actions can't do.
+```
+python jarvis-helper.py --full-control on     # or off
+```
+Safety: Jarvis refuses typing, commands, files, closing apps and power actions in any reply where it has just read an email or web page, so hidden instructions there can't take over your laptop. Files are only created or opened inside your user folder.

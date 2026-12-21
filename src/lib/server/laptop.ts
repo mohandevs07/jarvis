@@ -11,24 +11,40 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 export const LAPTOP_ACTIONS = [
   "open_app",
+  "close_app",
   "open_url",
   "play_youtube",
   "search_web",
+  "type_text",
+  "press_keys",
   "system_status",
   "volume",
   "media",
+  "brightness",
+  "wifi",
+  "bluetooth",
+  "power",
   "lock_screen",
+  "screenshot",
+  "create_file",
+  "open_path",
+  "clipboard",
+  "run_command",
 ] as const;
+
+/** Actions that could cause harm if an email or web page tricked the AI into running them. */
+export const SENSITIVE_ACTIONS = new Set<string>(["run_command", "create_file", "type_text", "press_keys", "power", "close_app"]);
 export type LaptopAction = (typeof LAPTOP_ACTIONS)[number];
 
 const ONLINE_MS = 20_000;
-const WAIT_MS = 12_000;
+const WAIT_MS = 15_000;
+const LONG_WAIT_MS = 40_000; // run_command / long typing
 
 export interface Device {
   id: string;
   name: string;
   last_seen: string | null;
-  info: { os?: string; apps?: string[] } | null;
+  info: { os?: string; apps?: string[]; full_control?: boolean; helper?: string } | null;
 }
 
 export const isOnline = (d: Pick<Device, "last_seen">, now = Date.now()) =>
@@ -60,9 +76,10 @@ export async function runOnLaptop(db: SupabaseClient, userId: string, action: st
     .single();
   if (error) throw error;
 
-  const until = Date.now() + WAIT_MS;
+  const long = action === "run_command" || (action === "type_text" && String(args.text ?? "").length > 300);
+  const until = Date.now() + (long ? LONG_WAIT_MS : WAIT_MS);
   while (Date.now() < until) {
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 500));
     const { data } = await db.from("device_commands").select("status, result").eq("id", cmd.id).single();
     if (data?.status === "done") return { device: device.name, ...(data.result ?? {}) };
     if (data?.status === "failed") throw new Error(data.result?.error ?? "The laptop couldn't do that.");

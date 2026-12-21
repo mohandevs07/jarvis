@@ -140,7 +140,9 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
 
   async function send(text: string, viaVoice = false) {
     const content = text.trim();
-    if (!content || sending) return;
+    // Typed messages wait their turn; spoken ones may interrupt ("Jarvis, actually…").
+    if (!content || (sending && !viaVoice)) return;
+    const myVoiceTurn = viaVoice ? ++voiceTurn.current : 0;
     setInput("");
     resize();
     // "Read that message for me" → read the last reply aloud instead of asking the AI.
@@ -151,6 +153,7 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
     }
     let reply: ChatMessage | null = null;
     let laptopAction = false;
+    inFlight.current++;
     setSending(true);
     const mine: Shown = {
       id: `tmp-${Date.now()}`,
@@ -186,11 +189,16 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         },
       ]);
     } finally {
-      setSending(false);
+      inFlight.current--;
+      if (!inFlight.current) setSending(false);
     }
+    // An interrupted voice request still shows its reply, but doesn't speak over the new one.
+    if (viaVoice && myVoiceTurn !== voiceTurn.current) return;
     // Laptop commands always get a spoken "Right away, sir." so you know it heard you.
     if (reply && (speakOn || viaVoice || laptopAction)) await play(reply.id, reply.content);
   }
+  const voiceTurn = useRef(0);
+  const inFlight = useRef(0);
   const sendRef = useRef(send);
   useEffect(() => {
     sendRef.current = send;
@@ -224,6 +232,10 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
         stopHandsFree.current = null;
       },
       onCommand: (t) => sendRef.current(t, true),
+      onInterrupt: () => {
+        voiceTurn.current++; // the request in progress won't speak when it finishes
+        setPlaying(null);
+      },
     });
   }
 

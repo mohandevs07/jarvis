@@ -55,7 +55,7 @@ export async function POST(req: Request) {
     const ctx: ToolContext = { userId: user.id, tz, google, laptop: !!laptop };
 
     const system = buildSystemPrompt({
-      laptop: laptop ? { name: laptop.name, os: laptop.info?.os } : null,
+      laptop: laptop ? { name: laptop.name, os: laptop.info?.os, fullControl: !!laptop.info?.full_control } : null,
       google: google ? { email: google.email, calendar } : null,
       name,
       about: profile?.about,
@@ -96,7 +96,7 @@ export async function POST(req: Request) {
 }
 
 function buildSystemPrompt(ctx: {
-  laptop: { name: string; os?: string } | null;
+  laptop: { name: string; os?: string; fullControl?: boolean } | null;
   google: { email: string | null; calendar: string | null } | null;
   name: string;
   about?: string | null;
@@ -157,7 +157,10 @@ ${ctx.google.calendar}
   }${
     ctx.laptop
       ? `LAPTOP (online: ${ctx.laptop.name}${ctx.laptop.os ? `, ${ctx.laptop.os}` : ""})
-- You can control it with the laptop tool: open apps and links, play music on YouTube, volume, media keys, status, lock.
+- You can control it with the laptop tool: apps, links, YouTube, typing, keyboard shortcuts, volume, brightness, Wi-Fi, Bluetooth, media keys, power, screenshots, files and folders, clipboard, status, lock${ctx.laptop.fullControl ? ", and any PowerShell command (full control is ON)" : ". Full control (PowerShell) is OFF; if they need something else, tell them they can turn it on with: python jarvis-helper.py --full-control on"}.
+- Break requests into steps and do all of them. Example: "open notepad and write a to z" = open_app notepad, then type_text "abcdefghijklmnopqrstuvwxyz". "Save it" = press_keys ctrl+s.
+- If a step fails, say which one and why in plain words, and suggest a fix.
+- Ask before shutting down, restarting, closing apps that may have unsaved work, or anything destructive.
 - Do it right away when they ask ("open VS Code", "play some lofi", "volume 40"), then ALWAYS reply with one short, confident Jarvis-style line, e.g. "Right away, sir. Notepad is open." or "On it, sir. Playing lofi on YouTube." Never reply with just "Done".
 
 `

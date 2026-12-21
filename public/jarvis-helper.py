@@ -7,7 +7,7 @@ First run asks for the pairing code from Jarvis (Me -> Laptop -> Pair this lapto
 Start automatically with Windows:   python jarvis-helper.py --startup
 Forget the pairing:                 python jarvis-helper.py --reset
 Full control (any PowerShell cmd):  python jarvis-helper.py --full-control on   (off to disable)
-Listen for "Jarvis" (app closed):   python jarvis-helper.py --listen on       (off to disable)
+Listen for "Hey Jarvis" (app closed): python jarvis-helper.py --listen on     (off to disable)
 Hear the voices you can pick:       python jarvis-helper.py --voices
 Test the voice:                     python jarvis-helper.py --say "Good morning, sir"
 
@@ -18,11 +18,11 @@ Safety: by default it only does a fixed list of things (apps, links, typing, sho
 volume, brightness, Wi-Fi, Bluetooth, power, files in your home folder, screenshots).
 Running any PowerShell command needs "full control", which is OFF until you turn it on.
 It updates itself from your Jarvis site when a new version comes out.
-Needs only Python 3.8+. Listening for "Jarvis" also needs two free packages (vosk, sounddevice)
-and a small offline speech model; --listen on installs them for you.
+Needs only Python 3.8+. Listening for "Hey Jarvis" also needs free packages (openwakeword,
+sounddevice) and a tiny offline wake-word model; --listen on installs them for you.
 
 Privacy: the wake word is detected offline on this laptop. Audio only leaves it after you say
-"Jarvis", and only that one request is sent to your Jarvis to be understood.
+"Hey Jarvis", and only that one request is sent to your Jarvis to be understood.
 """
 
 import base64
@@ -42,7 +42,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.4"
+VERSION = "1.5"
 APP_URL = "https://jarvis-lake-zeta.vercel.app"  # where updates come from
 UPDATE_EVERY = 6 * 3600
 ANNOUNCE_EVERY = 10
@@ -223,37 +223,39 @@ def announce(cfg):
 
 # ---------------------------------------------------------------- listening for "Jarvis"
 
-WAKE = re.compile(r"\b(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis|jarwis|jaavis|travis|jar vis|jarv is)\b", re.I)
-VOSK_MODEL = "vosk-model-small-en-us-0.15"  # ~40 MB, downloaded once, runs offline
+WAKE_MODEL = "hey_jarvis"  # openWakeWord's free pretrained "Hey Jarvis" model (~1 MB), runs offline
+WAKE_THRESHOLD = 0.5
 RATE = 16000
-BLOCK = 4000  # 0.25 s of audio per block
+BLOCK = 3840  # 0.24 s of audio per block (3 x the 80 ms frames the wake model uses)
 LISTEN = {"state": "off", "error": None}
 
 
 def listen_deps(install=False):
-    """Imports vosk + sounddevice, installing them first if asked."""
+    """Imports openwakeword + sounddevice, installing them first if asked."""
     try:
+        import numpy  # noqa: F401
+        import openwakeword  # noqa: F401
         import sounddevice  # noqa: F401
-        import vosk  # noqa: F401
         return True
     except ImportError:
         if not install:
             return False
-    print("Installing the free speech packages (vosk, sounddevice)… this takes a minute.")
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--upgrade", "vosk", "sounddevice"])
+    print("Installing the free wake-word packages (openwakeword, sounddevice)… this takes a minute or two.")
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--upgrade", "openwakeword", "sounddevice"])
     if r.returncode != 0:
-        print("Couldn't install them. Try:  python -m pip install vosk sounddevice")
+        print("Couldn't install them. Try:  python -m pip install openwakeword sounddevice")
         return False
-    import site
     import importlib
+    import site
     try:
         site.addsitedir(site.getusersitepackages())
     except Exception:
         pass
     importlib.invalidate_caches()
     try:
+        import numpy  # noqa: F401,F811
+        import openwakeword  # noqa: F401,F811
         import sounddevice  # noqa: F401,F811
-        import vosk  # noqa: F401,F811
         return True
     except ImportError:
         print("Installed. Start the helper again to use it.")
@@ -261,9 +263,10 @@ def listen_deps(install=False):
 
 
 def load_model():
-    import vosk
-    vosk.SetLogLevel(-1)
-    return vosk.Model(model_name=VOSK_MODEL)  # downloads to ~/.cache/vosk the first time
+    import openwakeword.utils
+    from openwakeword.model import Model
+    openwakeword.utils.download_models(model_names=[WAKE_MODEL])  # only downloads the first time
+    return Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
 
 
 def rms(block):
@@ -319,9 +322,9 @@ def ask_jarvis(cfg, wav):
 
 class Listener:
     """
-    Always-on, offline wake word ("Jarvis") with a tiny speech model, then:
+    Always-on, offline wake word ("Hey Jarvis", openWakeWord), then:
     record the request until you stop talking -> Jarvis understands and does it -> says the reply.
-    Say "Jarvis" while it's talking to cut it off. After a reply you have a few seconds to
+    Say "Hey Jarvis" while it's talking to cut it off. After a reply you have a few seconds to
     keep talking without saying "Jarvis" again.
     """
 
@@ -347,20 +350,20 @@ class Listener:
 
     def run(self):
         import collections
+        import numpy as np
         import sounddevice as sd
-        import vosk
         LISTEN.update(state="loading", error=None)
         try:
             model = load_model()
         except Exception as e:
-            LISTEN.update(state="error", error=f"speech model: {e}")
-            print(f"[jarvis] couldn't load the speech model: {e}")
+            LISTEN.update(state="error", error=f"wake-word model: {e}")
+            print(f"[jarvis] couldn't load the wake-word model: {e}")
             return
-        rec = vosk.KaldiRecognizer(model, RATE)
-        ring = collections.deque(maxlen=8)  # last 2 s, so "Jarvis, open notepad" in one breath isn't cut
+        ring = collections.deque(maxlen=8)  # last ~2 s, so "Hey Jarvis, open notepad" in one breath isn't cut
+        debug = sys.stdout is not None and sys.stdout.isatty()
         with sd.RawInputStream(samplerate=RATE, blocksize=BLOCK, dtype="int16", channels=1, callback=self._audio):
             LISTEN.update(state="listening", error=None)
-            print('[jarvis] listening for "Jarvis"… (what it hears is shown below as "(mic) …")')
+            print('[jarvis] listening for "Hey Jarvis"…')
             while True:
                 block = self.q.get()
                 ring.append(block)
@@ -370,21 +373,18 @@ class Listener:
                 # Follow-up: right after a reply, just start talking.
                 if time.time() < self.follow_until and not is_speaking() and self.loud(level):
                     self.follow_until = 0
-                    rec.Reset()
+                    model.reset()
                     self.request(list(ring)[-3:], chime_first=False)
                     ring.clear()
                     continue
-                if rec.AcceptWaveform(block):
-                    heard = json.loads(rec.Result()).get("text", "")
-                    if heard:
-                        print(f"[jarvis] (mic) {heard}")  # what the offline model understood
-                else:
-                    heard = json.loads(rec.PartialResult()).get("partial", "")
-                if heard and WAKE.search(heard):
-                    rec.Reset()
-                    if is_speaking() and WAKE.search(self.saying):
+                score = max(model.predict(np.frombuffer(block, dtype=np.int16)).values() or [0])
+                if debug and score > 0.15:
+                    print(f"[jarvis] (mic) sounded like \"Hey Jarvis\": {score:.0%}")
+                if score >= WAKE_THRESHOLD:
+                    model.reset()
+                    if is_speaking() and "jarvis" in self.saying.lower():
                         continue  # it's saying its own name, not you
-                    stop_speaking()  # "Jarvis" while it's talking = stop and listen
+                    stop_speaking()  # "Hey Jarvis" while it's talking = stop and listen
                     self.request(list(ring))
                     ring.clear()
 
@@ -451,8 +451,8 @@ def start_listener(cfg):
     if not cfg.get("listen"):
         return
     if not listen_deps():
-        LISTEN.update(state="error", error="speech packages missing: run  python jarvis-helper.py --listen on")
-        print("[jarvis] listening is on but vosk/sounddevice aren't installed. Run: python jarvis-helper.py --listen on")
+        LISTEN.update(state="error", error="wake-word packages missing: run  python jarvis-helper.py --listen on")
+        print("[jarvis] listening is on but openwakeword/sounddevice aren't installed. Run: python jarvis-helper.py --listen on")
         return
 
     def loop():
@@ -997,16 +997,16 @@ def main():
         if on:
             if not listen_deps(install=True):
                 return
-            print("Getting the offline speech model (about 40 MB, only the first time)…")
+            print("Getting the offline wake-word model (a few MB, only the first time)…")
             try:
                 load_model()
             except Exception as e:
-                print(f"Couldn't download the speech model: {e}. Check your internet and try again.")
+                print(f"Couldn't download the wake-word model: {e}. Check your internet and try again.")
                 return
         cfg["listen"] = on
         CONFIG.write_text(json.dumps(cfg))
         if on:
-            print('Listening is ON. Say "Jarvis, ..." anytime, even with the Jarvis app closed.')
+            print('Listening is ON. Say "Hey Jarvis, ..." anytime, even with the Jarvis app closed.')
             print("Restart the helper to start listening:")
             print("  Stop-Process -Name pythonw -ErrorAction SilentlyContinue; Start-Process pythonw jarvis-helper.py")
             print("If it can't hear you: Windows Settings > Privacy & security > Microphone > allow desktop apps.")

@@ -139,10 +139,14 @@ function chunks(text: string, max = 180): string[] {
 }
 
 /** Speaks text; resolves when it finishes, is stopped, or gets stuck (never hangs). */
+let saying = ""; // what Jarvis is saying right now (or said last), used to ignore its own voice
+export const currentSpeech = () => saying;
+
 export async function speak(text: string, pref: VoicePref = getVoicePref()): Promise<void> {
   if (!canSpeak()) return;
   stopSpeaking();
   const token = ++speakToken;
+  saying = toSpeech(text);
   const lang = navigator.language || "en-IN";
   const list = await voices();
   // The chosen voice, else a natural-sounding voice in the user's language, then any English one.
@@ -186,15 +190,63 @@ export function stopSpeaking() {
 export type HandsFreeState = "sleeping" | "listening" | "thinking" | "speaking" | "off";
 
 const WAKE = /\b(?:hey\s+|ok\s+|okay\s+|hi\s+)?(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis|jarwis|jaavis|travis)\b[\s,.!?:-]*/i;
+/** "Jarvis, stop" and friends: just stop talking, don't ask the AI anything. */
+const STOP = /^(?:stop|cancel|quiet|be quiet|shut up|enough|that'?s enough|never ?mind|nevermind|wait|hold on|pause|silence|ok stop|okay stop)(?:\s+(?:it|that|talking|please|now))*[\s.!]*$/i;
 const FOLLOW_UP_MS = 10_000;
 const COMMAND_SILENCE_MS = 1400; // after the wake word, wait this long for silence before acting
 const WATCHDOG_MS = 8000;
 
+const words = (t: string) =>
+  t
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s']/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+/** True if `run` appears word-for-word, in order, inside `text`. */
+function containsRun(text: string[], run: string[]) {
+  if (!run.length) return false;
+  outer: for (let i = 0; i + run.length <= text.length; i++) {
+    for (let j = 0; j < run.length; j++) if (text[i + j] !== run[j]) continue outer;
+    return true;
+  }
+  return false;
+}
+
+/** A short two-note chime: "I'm listening". Not speech, so the mic doesn't mistake it for words. */
+let audio: AudioContext | null = null;
+function chime() {
+  try {
+    const Ctx =
+      window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    audio ??= new Ctx();
+    if (audio.state === "suspended") void audio.resume();
+    const t = audio.currentTime;
+    [880, 1320].forEach((f, i) => {
+      const o = audio!.createOscillator();
+      const g = audio!.createGain();
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t + i * 0.09);
+      g.gain.exponentialRampToValueAtTime(0.12, t + i * 0.09 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.09 + 0.12);
+      o.connect(g).connect(audio!.destination);
+      o.start(t + i * 0.09);
+      o.stop(t + i * 0.09 + 0.14);
+    });
+  } catch {
+    /* no audio: the on-screen state still changes */
+  }
+}
+
 /**
  * Listens continuously while the app is open. Say "Jarvis" (alone or followed by a request).
  * After Jarvis answers, you have a few seconds to keep talking without the wake word.
- * While Jarvis is thinking or talking it still listens for its name: say "Jarvis, …" again to
- * interrupt it, and it stops talking and answers the new request instead.
+ *
+ * Interrupting: while Jarvis is thinking or talking it keeps listening for its name. The moment
+ * it hears "Jarvis" it stops talking, drops the old request (its reply still shows in the chat,
+ * silently), chimes, and takes whatever you say next as the new request. "Jarvis, stop" just stops.
+ *
  * A watchdog restarts the mic whenever the browser silently stops it.
  * Returns stop().
  */
@@ -221,20 +273,37 @@ export function startHandsFree(opts: {
   let pending = ""; // command text heard so far (after the wake word)
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let lastEvent = Date.now();
+  let lastWake = ""; // the transcript up to the wake word we already reacted to
+  let echo: string[] = []; // Jarvis's own words picked up right after an interrupt
 
   const setState = (s: HandsFreeState) => opts.onState(s);
   const awake = () => Date.now() < awakeUntil;
 
+  /** Stop the request in progress right now. Its reply still appears in the chat, silently. */
+  function interrupt() {
+    if (!busy) return;
+    job++;
+    busy = false;
+    stopSpeaking();
+    opts.onInterrupt?.();
+  }
+
   async function handle(command: string) {
-    const mine = ++job;
-    if (busy) {
-      // Interrupt: stop talking and answer the new request.
-      stopSpeaking();
-      opts.onInterrupt?.();
-    }
-    busy = true;
     pending = "";
     if (pendingTimer) clearTimeout(pendingTimer);
+    lastWake = "";
+    echo = [];
+    if (STOP.test(command.trim())) {
+      interrupt();
+      stopSpeaking();
+      awakeUntil = 0;
+      restart();
+      setState("sleeping");
+      return;
+    }
+    interrupt();
+    const mine = ++job;
+    busy = true;
     restart(); // fresh transcript, so the words just heard can't trigger again
     setState("thinking");
     try {
@@ -256,7 +325,27 @@ export function startHandsFree(opts: {
     pending = command;
     opts.onHeard?.(command);
     if (pendingTimer) clearTimeout(pendingTimer);
-    pendingTimer = setTimeout(() => pending.length > 1 && handle(pending), final ? COMMAND_SILENCE_MS / 2 : COMMAND_SILENCE_MS);
+    pendingTimer = setTimeout(
+      () => pending.length > 1 && handle(pending),
+      final ? COMMAND_SILENCE_MS / 2 : COMMAND_SILENCE_MS,
+    );
+  }
+
+  /** Was this "Jarvis" just Jarvis hearing itself say its own name? */
+  function selfHeard(before: string, name: string) {
+    const said = words(currentSpeech());
+    if (!busy || !said.length) return false;
+    const run = [...words(before).slice(-2), ...words(name).slice(-1)];
+    return run.length > 1 && containsRun(said, run);
+  }
+
+  /** Drop the words of Jarvis's reply that the mic caught between "Jarvis" and the interrupt. */
+  function withoutEcho(command: string) {
+    const w = words(command);
+    let k = 0;
+    while (k < echo.length && k < w.length && w[k] === echo[k]) k++;
+    if (k < 2) return command; // a word or two of noise is harmless; the AI copes
+    return command.split(/\s+/).slice(k).join(" ");
   }
 
   function stopRec() {
@@ -282,6 +371,7 @@ export function startHandsFree(opts: {
     r.lang = navigator.language || "en-IN";
     r.interimResults = true;
     r.continuous = true;
+    lastWake = "";
     if (!busy) setState(awake() ? "listening" : "sleeping");
     r.onresult = (e) => {
       if (rec !== r) return;
@@ -294,27 +384,29 @@ export function startHandsFree(opts: {
         lastFinal = e.results[i].isFinal;
       }
       all = all.trim();
-      const m = [...all.matchAll(new RegExp(WAKE, "gi"))].pop();
+      const wakes = [...all.matchAll(new RegExp(WAKE, "gi"))].filter(
+        (x) => !selfHeard(all.slice(0, x.index ?? 0), x[0]),
+      );
+      const m = wakes.pop();
       if (m) {
-        const command = all.slice((m.index ?? 0) + m[0].length).trim();
-        if (command.length > 1) {
-          if (busy) stopSpeaking(); // stop talking as soon as it hears its name
-          setState("listening");
-          queue(command, lastFinal);
-        } else if (lastFinal) {
-          // Just "Jarvis": stop whatever it's doing and wait for the request.
-          if (busy) {
-            job++; // the old request finishes silently
-            busy = false;
-            stopSpeaking();
-            opts.onInterrupt?.();
-          }
+        const at = (m.index ?? 0) + m[0].length;
+        let command = all.slice(at).trim();
+        // A new "Jarvis" (not one we already reacted to): react instantly, even before the
+        // browser has finished the sentence. Waiting is what made interrupts feel broken.
+        const key = String(wakes.length + 1); // how many times "Jarvis" was said in this session
+        if (key !== lastWake) {
+          lastWake = key;
+          const wasBusy = busy;
+          interrupt();
+          // Whatever followed "Jarvis" so far may be Jarvis's own voice still playing; remember it.
+          if (wasBusy) echo = words(command).filter((w) => words(currentSpeech()).includes(w));
           awakeUntil = Date.now() + FOLLOW_UP_MS;
-          opts.onHeard?.("");
+          chime();
           setState("listening");
-          stopRec();
-          speak("Yes?").finally(() => active && setTimeout(begin, 100));
+          opts.onHeard?.("");
         }
+        command = withoutEcho(command);
+        if (command.length > 1) queue(command, lastFinal);
       } else if (!busy && awake()) {
         const latest = e.results[e.results.length - 1];
         const text = latest[0].transcript.trim();
@@ -322,7 +414,7 @@ export function startHandsFree(opts: {
           setState("listening");
           queue(text, latest.isFinal);
         }
-      } else if (!busy && lastFinal) {
+      } else if (!busy && lastFinal && !pending) {
         setState("sleeping");
       }
     };
@@ -365,6 +457,7 @@ export function startHandsFree(opts: {
   const onVisible = () => !document.hidden && active && !running && begin();
   document.addEventListener("visibilitychange", onVisible);
 
+  chime(); // also unlocks audio while we still have the button click
   begin();
   return () => {
     active = false;

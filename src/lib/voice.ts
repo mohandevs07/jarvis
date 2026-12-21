@@ -193,12 +193,15 @@ const WATCHDOG_MS = 8000;
 /**
  * Listens continuously while the app is open. Say "Jarvis" (alone or followed by a request).
  * After Jarvis answers, you have a few seconds to keep talking without the wake word.
- * The mic pauses while Jarvis thinks and speaks, so it never hears itself.
+ * While Jarvis is thinking or talking it still listens for its name: say "Jarvis, …" again to
+ * interrupt it, and it stops talking and answers the new request instead.
  * A watchdog restarts the mic whenever the browser silently stops it.
  * Returns stop().
  */
 export function startHandsFree(opts: {
   onCommand: (text: string) => Promise<void>;
+  /** Called when a new request interrupts the one in progress. */
+  onInterrupt?: () => void;
   onState: (s: HandsFreeState) => void;
   onHeard?: (text: string) => void;
   onError: (message: string) => void;
@@ -210,7 +213,8 @@ export function startHandsFree(opts: {
   }
   const Ctor: RecognitionCtor = Found;
   let active = true;
-  let busy = false;
+  let busy = false; // a request is being answered (thinking or speaking)
+  let job = 0; // which request is current; older ones can't change state when they finish
   let running = false; // recognition is actually started
   let awakeUntil = 0; // follow-up window: no wake word needed until this time
   let rec: Recognition | null = null;
@@ -222,20 +226,28 @@ export function startHandsFree(opts: {
   const awake = () => Date.now() < awakeUntil;
 
   async function handle(command: string) {
-    if (busy) return;
+    const mine = ++job;
+    if (busy) {
+      // Interrupt: stop talking and answer the new request.
+      stopSpeaking();
+      opts.onInterrupt?.();
+    }
     busy = true;
     pending = "";
     if (pendingTimer) clearTimeout(pendingTimer);
-    stopRec();
+    restart(); // fresh transcript, so the words just heard can't trigger again
     setState("thinking");
     try {
       await opts.onCommand(command);
     } catch {
       /* the chat shows the error */
     } finally {
-      busy = false;
-      awakeUntil = Date.now() + FOLLOW_UP_MS;
-      if (active) setTimeout(begin, 150);
+      if (mine === job) {
+        busy = false;
+        awakeUntil = Date.now() + FOLLOW_UP_MS;
+        restart(); // drop anything the mic picked up of Jarvis's own voice
+        setState("listening");
+      }
     }
   }
 
@@ -258,16 +270,21 @@ export function startHandsFree(opts: {
     }
   }
 
+  function restart() {
+    stopRec();
+    if (active) setTimeout(begin, 120);
+  }
+
   function begin() {
-    if (!active || busy || running) return;
+    if (!active || running) return;
     const r = new Ctor();
     rec = r;
     r.lang = navigator.language || "en-IN";
     r.interimResults = true;
     r.continuous = true;
-    setState(awake() ? "listening" : "sleeping");
+    if (!busy) setState(awake() ? "listening" : "sleeping");
     r.onresult = (e) => {
-      if (rec !== r || busy) return;
+      if (rec !== r) return;
       lastEvent = Date.now();
       // Look at everything heard in this session, so a wake word split across results still counts.
       let all = "";
@@ -280,23 +297,32 @@ export function startHandsFree(opts: {
       const m = [...all.matchAll(new RegExp(WAKE, "gi"))].pop();
       if (m) {
         const command = all.slice((m.index ?? 0) + m[0].length).trim();
-        setState("listening");
-        if (command.length > 1) queue(command, lastFinal);
-        else if (lastFinal && !awake()) {
-          // Just "Jarvis": wait for the request.
+        if (command.length > 1) {
+          if (busy) stopSpeaking(); // stop talking as soon as it hears its name
+          setState("listening");
+          queue(command, lastFinal);
+        } else if (lastFinal) {
+          // Just "Jarvis": stop whatever it's doing and wait for the request.
+          if (busy) {
+            job++; // the old request finishes silently
+            busy = false;
+            stopSpeaking();
+            opts.onInterrupt?.();
+          }
           awakeUntil = Date.now() + FOLLOW_UP_MS;
           opts.onHeard?.("");
+          setState("listening");
           stopRec();
-          speak("Yes?").finally(() => active && !busy && setTimeout(begin, 100));
+          speak("Yes?").finally(() => active && setTimeout(begin, 100));
         }
-      } else if (awake()) {
+      } else if (!busy && awake()) {
         const latest = e.results[e.results.length - 1];
         const text = latest[0].transcript.trim();
         if (text.length > 1) {
           setState("listening");
           queue(text, latest.isFinal);
         }
-      } else if (lastFinal) {
+      } else if (!busy && lastFinal) {
         setState("sleeping");
       }
     };
@@ -315,7 +341,7 @@ export function startHandsFree(opts: {
       if (rec !== r) return;
       running = false;
       rec = null;
-      if (active && !busy) setTimeout(begin, 250);
+      if (active) setTimeout(begin, 250);
     };
     try {
       r.start();
@@ -330,21 +356,19 @@ export function startHandsFree(opts: {
 
   // Watchdog: some browsers stop listening without firing onend. Restart if we've gone quiet.
   const watchdog = setInterval(() => {
-    if (!active || busy) return;
+    if (!active) return;
     if (!running) begin();
-    else if (Date.now() - lastEvent > 60_000) {
-      stopRec();
-      begin();
-    }
+    else if (Date.now() - lastEvent > 60_000) restart();
   }, WATCHDOG_MS);
 
   // Coming back to the tab/window: make sure the mic is on.
-  const onVisible = () => !document.hidden && active && !busy && !running && begin();
+  const onVisible = () => !document.hidden && active && !running && begin();
   document.addEventListener("visibilitychange", onVisible);
 
   begin();
   return () => {
     active = false;
+    job++;
     clearInterval(watchdog);
     if (pendingTimer) clearTimeout(pendingTimer);
     document.removeEventListener("visibilitychange", onVisible);

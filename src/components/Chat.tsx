@@ -221,6 +221,20 @@ export default function Chat({ onDataChanged }: { onDataChanged: () => void }) {
       return;
     }
     stopListening.current?.();
+    startAppHandsFree();
+  }
+
+  async function startAppHandsFree() {
+    // If the laptop helper already listens for "Jarvis", two listeners would both answer.
+    const { data: devices } = await supabase().from("devices").select("*");
+    const laptopHears = (devices ?? []).some(
+      (d: { info?: { listening?: boolean } | null; last_seen?: string | null }) =>
+        d.info?.listening && d.last_seen && Date.now() - new Date(d.last_seen).getTime() < 20_000,
+    );
+    if (laptopHears) {
+      setVoiceError("Your laptop is already listening for \"Jarvis\" (even with this app closed), so just talk. Hands-free here would answer twice.");
+      return;
+    }
     stopHandsFree.current = startHandsFree({
       onState: (st) => {
         setHandsFree(st);

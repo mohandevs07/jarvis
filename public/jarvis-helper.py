@@ -7,6 +7,7 @@ First run asks for the pairing code from Jarvis (Me -> Laptop -> Pair this lapto
 Start automatically with Windows:   python jarvis-helper.py --startup
 Forget the pairing:                 python jarvis-helper.py --reset
 Full control (any PowerShell cmd):  python jarvis-helper.py --full-control on   (off to disable)
+Listen for "Jarvis" (app closed):   python jarvis-helper.py --listen on       (off to disable)
 Hear the voices you can pick:       python jarvis-helper.py --voices
 Test the voice:                     python jarvis-helper.py --say "Good morning, sir"
 
@@ -17,7 +18,11 @@ Safety: by default it only does a fixed list of things (apps, links, typing, sho
 volume, brightness, Wi-Fi, Bluetooth, power, files in your home folder, screenshots).
 Running any PowerShell command needs "full control", which is OFF until you turn it on.
 It updates itself from your Jarvis site when a new version comes out.
-Needs only Python 3.8+ (no extra packages).
+Needs only Python 3.8+. Listening for "Jarvis" also needs two free packages (vosk, sounddevice)
+and a small offline speech model; --listen on installs them for you.
+
+Privacy: the wake word is detected offline on this laptop. Audio only leaves it after you say
+"Jarvis", and only that one request is sent to your Jarvis to be understood.
 """
 
 import base64
@@ -29,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -36,7 +42,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.2"
+VERSION = "1.3"
 APP_URL = "https://jarvis-lake-zeta.vercel.app"  # where updates come from
 UPDATE_EVERY = 6 * 3600
 ANNOUNCE_EVERY = 10
@@ -180,6 +186,20 @@ def say(text, cfg=None, wait=False):
         _speaker.wait()
 
 
+def stop_speaking():
+    """Stops whatever the laptop is saying right now."""
+    global _speaker
+    if _speaker and _speaker.poll() is None:
+        try:
+            _speaker.kill()
+        except Exception:
+            pass
+
+
+def is_speaking():
+    return bool(_speaker and _speaker.poll() is None)
+
+
 def list_voices():
     if IS_WIN:
         subprocess.run([
@@ -199,6 +219,250 @@ def announce(cfg):
     for m in items:
         print(f"[jarvis] speaking {m.get('kind')}")
         say(m.get("content", ""), cfg)
+
+
+# ---------------------------------------------------------------- listening for "Jarvis"
+
+WAKE = re.compile(r"\b(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis|jarwis|jaavis|travis|jar vis|jarv is)\b", re.I)
+VOSK_MODEL = "vosk-model-small-en-us-0.15"  # ~40 MB, downloaded once, runs offline
+RATE = 16000
+BLOCK = 4000  # 0.25 s of audio per block
+LISTEN = {"state": "off", "error": None}
+
+
+def listen_deps(install=False):
+    """Imports vosk + sounddevice, installing them first if asked."""
+    try:
+        import sounddevice  # noqa: F401
+        import vosk  # noqa: F401
+        return True
+    except ImportError:
+        if not install:
+            return False
+    print("Installing the free speech packages (vosk, sounddevice)… this takes a minute.")
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--upgrade", "vosk", "sounddevice"])
+    if r.returncode != 0:
+        print("Couldn't install them. Try:  python -m pip install vosk sounddevice")
+        return False
+    import site
+    import importlib
+    try:
+        site.addsitedir(site.getusersitepackages())
+    except Exception:
+        pass
+    importlib.invalidate_caches()
+    try:
+        import sounddevice  # noqa: F401,F811
+        import vosk  # noqa: F401,F811
+        return True
+    except ImportError:
+        print("Installed. Start the helper again to use it.")
+        return False
+
+
+def load_model():
+    import vosk
+    vosk.SetLogLevel(-1)
+    return vosk.Model(model_name=VOSK_MODEL)  # downloads to ~/.cache/vosk the first time
+
+
+def rms(block):
+    """Loudness of a block of 16-bit audio."""
+    import array
+    a = array.array("h", block)
+    if not a:
+        return 0
+    step = 4  # every 4th sample is plenty and 4x cheaper
+    n = 0
+    total = 0
+    for i in range(0, len(a), step):
+        total += a[i] * a[i]
+        n += 1
+    return (total / n) ** 0.5
+
+
+def chime(kind="wake"):
+    """Short beep: wake = "I'm listening", done = "got it", miss = "didn't catch that"."""
+    if not IS_WIN:
+        return
+    import winsound
+    tones = {"wake": [(880, 90), (1320, 110)], "done": [(1320, 70)], "miss": [(660, 120), (440, 160)]}[kind]
+    threading.Thread(target=lambda: [winsound.Beep(f, d) for f, d in tones], daemon=True).start()
+
+
+def to_wav(frames):
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+def ask_jarvis(cfg, wav):
+    """Sends one spoken request to your Jarvis; returns its JSON answer."""
+    url = (cfg.get("app") or APP_URL).rstrip("/") + "/api/device/voice"
+    req = urllib.request.Request(url, data=wav, method="POST",
+                                 headers={"Authorization": f"Bearer {cfg['token']}", "Content-Type": "audio/wav"})
+    try:
+        with urllib.request.urlopen(req, timeout=70) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return {"error": json.loads(e.read() or b"{}").get("error") or f"error {e.code}"}
+        except Exception:
+            return {"error": f"error {e.code}"}
+
+
+class Listener:
+    """
+    Always-on, offline wake word ("Jarvis") with a tiny speech model, then:
+    record the request until you stop talking -> Jarvis understands and does it -> says the reply.
+    Say "Jarvis" while it's talking to cut it off. After a reply you have a few seconds to
+    keep talking without saying "Jarvis" again.
+    """
+
+    FOLLOW_UP = 7.0     # seconds after a reply where no wake word is needed
+    START_WAIT = 6.0    # after "Jarvis", wait this long for the request to start
+    END_SILENCE = 1.0   # this much quiet ends the request
+    MAX_REQUEST = 20.0  # longest request
+
+    def __init__(self, cfg):
+        import queue
+        self.cfg = cfg
+        self.q = queue.Queue()
+        self.noise = 300.0  # background loudness, learned as it runs
+        self.follow_until = 0.0
+        self.job = 0       # the newest request; older answers stay silent
+        self.saying = ""   # the reply being spoken, so Jarvis can't wake itself up
+
+    def loud(self, level):
+        return level > max(450.0, self.noise * 2.8)
+
+    def _audio(self, indata, frames, t, status):
+        self.q.put(bytes(indata))
+
+    def run(self):
+        import collections
+        import sounddevice as sd
+        import vosk
+        LISTEN.update(state="loading", error=None)
+        try:
+            model = load_model()
+        except Exception as e:
+            LISTEN.update(state="error", error=f"speech model: {e}")
+            print(f"[jarvis] couldn't load the speech model: {e}")
+            return
+        rec = vosk.KaldiRecognizer(model, RATE)
+        ring = collections.deque(maxlen=8)  # last 2 s, so "Jarvis, open notepad" in one breath isn't cut
+        with sd.RawInputStream(samplerate=RATE, blocksize=BLOCK, dtype="int16", channels=1, callback=self._audio):
+            LISTEN.update(state="listening", error=None)
+            print('[jarvis] listening for "Jarvis"…')
+            while True:
+                block = self.q.get()
+                ring.append(block)
+                level = rms(block)
+                if not self.loud(level):
+                    self.noise = self.noise * 0.97 + level * 0.03
+                # Follow-up: right after a reply, just start talking.
+                if time.time() < self.follow_until and not is_speaking() and self.loud(level):
+                    self.follow_until = 0
+                    rec.Reset()
+                    self.request(list(ring)[-3:], chime_first=False)
+                    ring.clear()
+                    continue
+                if rec.AcceptWaveform(block):
+                    heard = json.loads(rec.Result()).get("text", "")
+                else:
+                    heard = json.loads(rec.PartialResult()).get("partial", "")
+                if heard and WAKE.search(heard):
+                    rec.Reset()
+                    if is_speaking() and WAKE.search(self.saying):
+                        continue  # it's saying its own name, not you
+                    stop_speaking()  # "Jarvis" while it's talking = stop and listen
+                    self.request(list(ring))
+                    ring.clear()
+
+    def request(self, pre, chime_first=True):
+        """Records one request (starting with the audio just before), sends it, speaks the answer."""
+        if chime_first:
+            chime("wake")
+        frames = list(pre)
+        started = False  # has the request itself started (after "Jarvis")?
+        quiet = 0.0
+        n = 0
+        while True:
+            block = self.q.get()
+            frames.append(block)
+            n += 1
+            if self.loud(rms(block)) and (n > 1 or not chime_first):  # first block may be the beep
+                started, quiet = True, 0.0
+            else:
+                quiet += BLOCK / RATE
+            elapsed = n * BLOCK / RATE  # audio time, so a slow PC can't cut you off
+            if started and quiet >= self.END_SILENCE:
+                break
+            if not started and elapsed > self.START_WAIT:
+                chime("miss")
+                return
+            if elapsed > self.MAX_REQUEST:
+                break
+        chime("done")
+        self.job += 1
+        threading.Thread(target=self.answer, args=(to_wav(frames), self.job, chime_first), daemon=True).start()
+
+    def answer(self, wav, job, woke=True):
+        try:
+            res = ask_jarvis(self.cfg, wav)
+            if res.get("error"):
+                print(f"[jarvis] voice request failed: {res['error']}")
+                if job != self.job:
+                    return
+                say("Sorry sir, I couldn't do that. " + str(res["error"])[:120], self.cfg)
+                return
+            print(f"[jarvis] heard: {res.get('heard')!r}")
+            if job != self.job:
+                return  # you asked something newer meanwhile; its answer will speak
+            if res.get("listen"):
+                # Only "Jarvis" was heard: keep listening for the request.
+                # (A follow-up that was just background noise ends quietly instead.)
+                if woke:
+                    self.follow_until = time.time() + self.FOLLOW_UP
+                    chime("wake")
+                return
+            reply = res.get("reply") or ""
+            if reply:
+                print(f"[jarvis] reply: {reply[:200]}")
+                self.saying = reply
+                say(reply, self.cfg, wait=True)
+                self.saying = ""
+                if job == self.job:
+                    self.follow_until = time.time() + self.FOLLOW_UP
+        except Exception as e:
+            print(f"[jarvis] voice request failed: {e}")
+
+
+def start_listener(cfg):
+    if not cfg.get("listen"):
+        return
+    if not listen_deps():
+        LISTEN.update(state="error", error="speech packages missing: run  python jarvis-helper.py --listen on")
+        print("[jarvis] listening is on but vosk/sounddevice aren't installed. Run: python jarvis-helper.py --listen on")
+        return
+
+    def loop():
+        while True:
+            try:
+                Listener(cfg).run()
+            except Exception as e:
+                LISTEN.update(state="error", error=f"microphone: {e}")
+                print(f"[jarvis] microphone problem ({e}), retrying in 30 s…")
+            time.sleep(30)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 # ---------------------------------------------------------------- actions
@@ -647,7 +911,8 @@ def run_command(args):
 
 def system_info():
     return {"os": f"{platform.system()} {platform.release()}", "helper": VERSION, "machine": platform.node(),
-            "full_control": bool(CFG_REF.get("full_control"))}
+            "full_control": bool(CFG_REF.get("full_control")),
+            "listening": LISTEN["state"] == "listening", "listen_state": LISTEN["state"], "listen_error": LISTEN["error"]}
 
 
 ACTIONS = {
@@ -723,6 +988,29 @@ def main():
               else "Full control is OFF: Jarvis can only use its built-in safe actions.")
         print("The running helper picks this up within 30 seconds.")
         return
+    if "--listen" in sys.argv:
+        cfg = load_config() or pair()
+        i = sys.argv.index("--listen")
+        on = (sys.argv[i + 1] if len(sys.argv) > i + 1 else "on").lower() in ("on", "yes", "true", "1")
+        if on:
+            if not listen_deps(install=True):
+                return
+            print("Getting the offline speech model (about 40 MB, only the first time)…")
+            try:
+                load_model()
+            except Exception as e:
+                print(f"Couldn't download the speech model: {e}. Check your internet and try again.")
+                return
+        cfg["listen"] = on
+        CONFIG.write_text(json.dumps(cfg))
+        if on:
+            print('Listening is ON. Say "Jarvis, ..." anytime, even with the Jarvis app closed.')
+            print("Restart the helper to start listening:")
+            print("  Stop-Process -Name pythonw -ErrorAction SilentlyContinue; Start-Process pythonw jarvis-helper.py")
+            print("If it can't hear you: Windows Settings > Privacy & security > Microphone > allow desktop apps.")
+        else:
+            print("Listening is OFF. Restart the helper to apply.")
+        return
     if "--version" in sys.argv:
         print(VERSION)
         return
@@ -742,6 +1030,7 @@ def main():
     cfg = load_config() or pair()
     CFG_REF.update(cfg)
     check_update(cfg)
+    start_listener(cfg)
     print(f"Jarvis Helper {VERSION} is running. Keep this window open (or use --startup). Ctrl+C to stop.")
     last_update = time.time()
     last_info = 0.0

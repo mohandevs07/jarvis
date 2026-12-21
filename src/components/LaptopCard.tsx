@@ -8,7 +8,14 @@ interface Device {
   id: string;
   name: string;
   last_seen: string | null;
-  info: { os?: string; helper?: string; full_control?: boolean } | null;
+  info: {
+    os?: string;
+    helper?: string;
+    full_control?: boolean;
+    listening?: boolean;
+    listen_state?: string;
+    listen_error?: string | null;
+  } | null;
   announce?: boolean; // arrives with v4.sql
 }
 
@@ -86,7 +93,7 @@ export default function LaptopCard() {
         <div className="text-sm font-medium">Control your laptop</div>
         <div className="text-xs text-muted">
           Say things like &ldquo;open VS Code&rdquo;, &ldquo;play lofi on YouTube&rdquo;, &ldquo;volume 40&rdquo; or &ldquo;how&apos;s my battery?&rdquo;.
-          A small free helper app runs on the laptop and updates itself. By default it only does a fixed list of safe things; to let Jarvis run any command, run <code className="text-accent">python jarvis-helper.py --full-control on</code> on the laptop.
+          A small free helper app runs on the laptop and updates itself. By default it only does a fixed list of safe things; to let Jarvis run any command, run <code className="text-accent">python jarvis-helper.py --full-control on</code> on the laptop. To talk to Jarvis with the app closed, run <code className="text-accent">python jarvis-helper.py --listen on</code>.
         </div>
       </div>
 
@@ -101,8 +108,10 @@ export default function LaptopCard() {
                   {d.name}
                   {d.info?.os && <span className="truncate text-xs text-muted">· {d.info.os}</span>}
                   {d.info?.full_control && <span className="rounded bg-amber-500/15 px-1.5 text-[10px] text-amber-300">full control</span>}
+                  {on && d.info?.listening && <span className="rounded bg-emerald-500/15 px-1.5 text-[10px] text-emerald-300">🎤 hears &ldquo;Jarvis&rdquo;</span>}
                 </div>
                 <div className="text-xs text-muted">{on ? "Online, ready for commands" : d.last_seen ? "Offline: start Jarvis Helper" : "Waiting for the helper to connect…"}</div>
+                {on && d.info?.listen_error && <div className="text-xs text-amber-300">Listening problem: {d.info.listen_error}</div>}
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 {d.announce !== undefined && (

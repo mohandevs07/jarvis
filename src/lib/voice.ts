@@ -1,4 +1,5 @@
 "use client";
+import { STOP_WORDS, WAKE_WORD } from "@/lib/wake";
 
 /* Free, built-in browser voice: SpeechRecognition (speech → text) and speechSynthesis (text → speech). */
 
@@ -189,9 +190,8 @@ export function stopSpeaking() {
 
 export type HandsFreeState = "sleeping" | "listening" | "thinking" | "speaking" | "off";
 
-const WAKE = /\b(?:hey\s+|ok\s+|okay\s+|hi\s+)?(?:jarvis|jarvi|javis|jervis|jarves|jarvish|jaarvis|jarwis|jaavis|travis)\b[\s,.!?:-]*/i;
-/** "Jarvis, stop" and friends: just stop talking, don't ask the AI anything. */
-const STOP = /^(?:stop|cancel|quiet|be quiet|shut up|enough|that'?s enough|never ?mind|nevermind|wait|hold on|pause|silence|ok stop|okay stop)(?:\s+(?:it|that|talking|please|now))*[\s.!]*$/i;
+const WAKE = WAKE_WORD;
+const STOP = STOP_WORDS;
 const FOLLOW_UP_MS = 10_000;
 const COMMAND_SILENCE_MS = 1400; // after the wake word, wait this long for silence before acting
 const WATCHDOG_MS = 8000;
